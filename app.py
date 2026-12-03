@@ -1,5 +1,5 @@
 from core import *
-from core import _queue_lock, _feed_state_lock, _thread_local
+from core import _queue_lock, _alert_send_lock, _feed_state_lock, _thread_local
 from fetchers import *
 
 _last_flush_time = utc_now()
@@ -303,7 +303,6 @@ def classify_and_insert(candidates):
     inserted_count = 0
     processed_count = 0
     failed_items = []
-    new_alerts = []
 
     batches = list(chunk_list(candidates, LLM_BATCH_SIZE))
     total_batches = len(batches)
@@ -356,32 +355,14 @@ def classify_and_insert(candidates):
                 "raw_llm_json": json.dumps(result, ensure_ascii=False),
             }
 
-            is_alert = score >= ALERT_THRESHOLD
-
             if insert_item(item, sent_alert=0, digest_sent=0):
                 inserted_count += 1
-                if is_alert:
-                    new_alerts.append(item)
 
             mark_url_processed(original, "accepted")
 
         time.sleep(2)
 
-    if new_alerts:
-        new_alerts.sort(key=lambda x: safe_float(x.get("relevance_score", 0)), reverse=True)
-        sent_urls = send_immediate_alerts(new_alerts)
-        if sent_urls:
-            conn = connect_db()
-            cur = conn.cursor()
-            digest_flag = 0 if INCLUDE_ALERTS_IN_DIGEST else 1
-            cur.executemany(
-                "UPDATE items SET sent_alert = 1, digest_sent = ? WHERE url = ?",
-                [(digest_flag, url) for url in sent_urls],
-            )
-            conn.commit()
-        skipped = len(new_alerts) - len(sent_urls)
-        if skipped > 0:
-            log.info(f"{skipped} alert-tier item(s) not sent as immediate alerts this flush; they remain eligible for the next digest.")
+    flush_pending_alerts()
 
     return {
         "inserted": inserted_count,
@@ -641,7 +622,9 @@ def print_config():
     log.info(f"LLM_MIN_SCORE: {LLM_MIN_SCORE}")
     log.info(f"ALERT_THRESHOLD: {ALERT_THRESHOLD}")
     log.info(f"MAX_ALERTS_PER_FLUSH: {MAX_ALERTS_PER_FLUSH}")
+    log.info(f"ALERT_RETRY_MINUTES: {ALERT_RETRY_MINUTES}")
     log.info(f"DIGEST_MAX_ITEMS: {DIGEST_MAX_ITEMS}")
+    log.info(f"INCLUDE_ALERTS_IN_DIGEST: {INCLUDE_ALERTS_IN_DIGEST}")
     log.info(f"ENABLE_ARXIV: {ENABLE_ARXIV} categories: {ARXIV_CATEGORIES} per category: {ARXIV_RESULTS_PER_CATEGORY} workers: {ARXIV_FETCH_WORKERS}")
     log.info(f"ENABLE_HACKERNEWS: {ENABLE_HACKERNEWS} HN_NEW_STORIES_PER_RUN: {HN_NEW_STORIES_PER_RUN} workers: {HN_FETCH_WORKERS} high_water_mark: {get_hn_high_water_mark()}")
     log.info(f"ENABLE_TECHMEME: {ENABLE_TECHMEME} TECHMEME_MAX_ITEMS: {TECHMEME_MAX_ITEMS}")
@@ -683,6 +666,14 @@ def main():
         maybe_flush,
         "interval",
         seconds=CHECK_QUEUE_SECONDS,
+        max_instances=1,
+        coalesce=True,
+    )
+
+    scheduler.add_job(
+        flush_pending_alerts,
+        "interval",
+        minutes=ALERT_RETRY_MINUTES,
         max_instances=1,
         coalesce=True,
     )
