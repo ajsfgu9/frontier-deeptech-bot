@@ -128,13 +128,14 @@ CANDIDATE_QUEUE_MAX = get_int("CANDIDATE_QUEUE_MAX", 360)
 
 LLM_BATCH_SIZE = max(1, get_int("LLM_BATCH_SIZE", 8))
 LLM_MIN_SCORE = get_float("LLM_MIN_SCORE", 7.0)
-ALERT_THRESHOLD = get_float("ALERT_THRESHOLD", 8.5)
+ALERT_THRESHOLD = get_float("ALERT_THRESHOLD", 7.5)
 
 ARXIV_RESULTS_PER_CATEGORY = get_int("ARXIV_RESULTS_PER_CATEGORY", 6)
 HN_NEW_STORIES_PER_RUN = get_int("HN_NEW_STORIES_PER_RUN", 80)
 TECHMEME_MAX_ITEMS = get_int("TECHMEME_MAX_ITEMS", 40)
 
 MAX_ALERTS_PER_FLUSH = get_int("MAX_ALERTS_PER_FLUSH", 8)
+ALERT_RETRY_MINUTES = max(1, get_int("ALERT_RETRY_MINUTES", 2))
 DIGEST_MAX_ITEMS = get_int("DIGEST_MAX_ITEMS", 20)
 SEND_EMPTY_DIGEST = get_bool("SEND_EMPTY_DIGEST", False)
 INCLUDE_ALERTS_IN_DIGEST = get_bool("INCLUDE_ALERTS_IN_DIGEST", False)
@@ -268,6 +269,7 @@ CANDIDATE_QUEUE: list = []
 SEEN_URLS_CACHE: dict = {}
 SEEN_FINGERPRINTS_CACHE: dict = {}
 _queue_lock = Lock()
+_alert_send_lock = Lock()
 _last_flush_time: dt.datetime = None  # type: ignore[assignment]
 
 FEED_FAILURE_STATE: dict = {}
@@ -812,20 +814,95 @@ def send_immediate_alerts(alert_items):
     if not alert_items:
         return []
 
-    items_to_send = alert_items[:MAX_ALERTS_PER_FLUSH]
+    items_to_send = (
+        alert_items[:MAX_ALERTS_PER_FLUSH]
+        if MAX_ALERTS_PER_FLUSH > 0
+        else list(alert_items)
+    )
 
-    blocks = ["🚨 <b>High-signal Frontier Deep-Tech alert</b>"]
+    header = "🚨 <b>High-signal Frontier Deep-Tech alert</b>"
+    max_msg_chars = 3800
+    batches = []
+    current_blocks = [header]
+    current_items = []
+    current_len = len(header)
+
     for item in items_to_send:
-        blocks.append(format_item_html(item, include_score=True))
+        block = format_item_html(item, include_score=True)
+        separator_len = 2  # "\n\n"
+        if current_items and (current_len + separator_len + len(block)) > max_msg_chars:
+            batches.append((current_items, "\n\n".join(current_blocks)))
+            current_blocks = [header, block]
+            current_items = [item]
+            current_len = len(header) + separator_len + len(block)
+        else:
+            current_blocks.append(block)
+            current_items.append(item)
+            current_len += separator_len + len(block)
 
-    message = "\n\n".join(blocks)
+    if current_items:
+        batches.append((current_items, "\n\n".join(current_blocks)))
 
-    if not send_telegram(message):
-        log.warning("Immediate alert send failed; leaving these items for the next digest.")
-        return []
+    sent_urls = []
+    for batch_items, message in batches:
+        if not send_telegram(message):
+            log.warning(
+                f"Immediate alert send failed for {len(batch_items)} item(s); "
+                "they remain pending in SQLite for the next alert retry cycle."
+            )
+            break
+        sent_urls.extend(item["url"] for item in batch_items)
 
-    log.info(f"Sent {len(items_to_send)} immediate alert items.")
-    return [item["url"] for item in items_to_send]
+    if sent_urls:
+        log.info(f"Sent {len(sent_urls)} immediate alert item(s).")
+    return sent_urls
+
+
+def flush_pending_alerts():
+    """Send pending alert-tier items (relevance_score >= ALERT_THRESHOLD) from SQLite.
+
+    Backed by SQLite rather than an in-memory per-flush list so items capped by
+    MAX_ALERTS_PER_FLUSH or delayed by transient Telegram errors are always retried
+    as high-signal alerts instead of being demoted into periodic digests.
+    """
+    with _alert_send_lock:
+        conn = connect_db()
+        cur = conn.cursor()
+        time_window = (utc_now() - dt.timedelta(hours=24)).isoformat()
+
+        cur.execute(
+            """
+            SELECT * FROM items
+            WHERE sent_alert = 0
+              AND digest_sent = 0
+              AND relevance_score >= ?
+              AND created_at >= ?
+            ORDER BY relevance_score DESC, created_at ASC
+            """,
+            (ALERT_THRESHOLD, time_window),
+        )
+        rows = cur.fetchall()
+        if not rows:
+            return 0
+
+        sent_urls = send_immediate_alerts(rows)
+        if sent_urls:
+            digest_flag = 0 if INCLUDE_ALERTS_IN_DIGEST else 1
+            cur.executemany(
+                "UPDATE items SET sent_alert = 1, digest_sent = ? WHERE url = ?",
+                [(digest_flag, url) for url in sent_urls],
+            )
+            conn.commit()
+
+        remaining = len(rows) - len(sent_urls)
+        if remaining > 0:
+            log.info(
+                f"{remaining} alert-tier item(s) remain pending after this flush "
+                f"(MAX_ALERTS_PER_FLUSH={MAX_ALERTS_PER_FLUSH}); "
+                f"will retry as immediate alerts in {ALERT_RETRY_MINUTES} min."
+            )
+
+        return len(sent_urls)
 
 
 def send_digest():
@@ -834,17 +911,32 @@ def send_digest():
     
     time_window = (utc_now() - dt.timedelta(hours=24)).isoformat()
     
-    cur.execute(
-        """
-        SELECT * FROM items
-        WHERE digest_sent = 0 
-          AND relevance_score >= ? 
-          AND created_at >= ?
-        ORDER BY relevance_score DESC, created_at DESC
-        LIMIT ?
-        """,
-        (LLM_MIN_SCORE, time_window, DIGEST_MAX_ITEMS),
-    )
+    if INCLUDE_ALERTS_IN_DIGEST:
+        cur.execute(
+            """
+            SELECT * FROM items
+            WHERE digest_sent = 0 
+              AND relevance_score >= ? 
+              AND (relevance_score < ? OR sent_alert = 1)
+              AND created_at >= ?
+            ORDER BY relevance_score DESC, created_at DESC
+            LIMIT ?
+            """,
+            (LLM_MIN_SCORE, ALERT_THRESHOLD, time_window, DIGEST_MAX_ITEMS),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT * FROM items
+            WHERE digest_sent = 0 
+              AND relevance_score >= ? 
+              AND relevance_score < ?
+              AND created_at >= ?
+            ORDER BY relevance_score DESC, created_at DESC
+            LIMIT ?
+            """,
+            (LLM_MIN_SCORE, ALERT_THRESHOLD, time_window, DIGEST_MAX_ITEMS),
+        )
     rows = cur.fetchall()
 
     if not rows:
