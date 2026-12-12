@@ -18,35 +18,39 @@ def _normalize_llm_provider(provider_name):
     return value
 
 
-def parse_model_sequence(model_spec, default_model="", strip_models_prefix=False):
-    """Universal parser turning a whitespace/comma/pipe/semicolon-separated model string
-    into an ordered, deduplicated sequence: model1 -> model2 -> model3 -> ...
+def _parse_model_sequence(raw_models, default_model="", strip_models_prefix=False):
+    """Universal model-sequence parser supporting space-, comma-, semicolon-, or pipe-separated models.
+
+    Example:
+      GEMINI_MODEL=gemini-3.5-flash-lite gemini-3.1-flash-lite gemini-2.5-flash-lite
+      OPENROUTER_MODEL=deepseek/deepseek-v4-flash google/gemini-2.5-flash-lite
     """
     models = []
-    raw = str(model_spec or "")
-    for token in re.split(r"[\s,;|]+", raw.strip()):
-        name = token.strip()
+    cleaned = (raw_models or "").strip().strip('"').strip("'")
+    for part in re.split(r"[\s,;|]+", cleaned):
+        name = part.strip().strip('"').strip("'")
         if strip_models_prefix and name.startswith("models/"):
             name = name[len("models/"):]
         if name and name not in models:
             models.append(name)
     if not models and default_model:
-        name = default_model.strip()
-        if strip_models_prefix and name.startswith("models/"):
-            name = name[len("models/"):]
-        if name:
-            models.append(name)
+        for part in re.split(r"[\s,;|]+", default_model.strip()):
+            name = part.strip().strip('"').strip("'")
+            if strip_models_prefix and name.startswith("models/"):
+                name = name[len("models/"):]
+            if name and name not in models:
+                models.append(name)
     return models
 
 
 def _get_provider_models(provider):
     if provider == "gemini":
-        return parse_model_sequence(
+        return _parse_model_sequence(
             GEMINI_MODEL,
             default_model="gemini-3.5-flash-lite",
             strip_models_prefix=True,
         )
-    return parse_model_sequence(
+    return _parse_model_sequence(
         OPENROUTER_MODEL,
         default_model="deepseek/deepseek-v4-flash",
         strip_models_prefix=False,
@@ -291,27 +295,38 @@ def _call_gemini_model(system_prompt, user_prompt, model, fast_fail_on_429=False
     return None
 
 
-def _query_provider_model_sequence(provider, system_prompt, user_prompt, has_fallback_provider=False):
-    """Universal sequential model runner for any configured LLM provider."""
-    provider_label = "Gemini" if provider == "gemini" else "OpenRouter"
-    if not _provider_has_key(provider):
-        log.error(f"Missing API key for {provider_label}. {provider_label} classification skipped.")
-        return None
+def _call_provider_model_sequence(provider, system_prompt, user_prompt, has_fallback_provider=False):
+    """Universal sequential model runner for any provider (gemini or openrouter).
+
+    Iterates through the provider's configured model sequence in order
+    (model 1 -> model 2 -> model 3 -> ...), returning on the first success.
+    """
+    if provider == "gemini":
+        provider_label = "Gemini"
+        if not GEMINI_API_KEY:
+            log.error("Missing GEMINI_API_KEY. Gemini API classification skipped.")
+            return None
+        call_model_fn = _call_gemini_model
+    else:
+        provider_label = "OpenRouter"
+        if not OPENROUTER_API_KEY:
+            log.error("Missing OPENROUTER_API_KEY. OpenRouter classification skipped.")
+            return None
+        call_model_fn = _call_openrouter_model
 
     models = _get_provider_models(provider)
     if not models:
-        log.error(f"No models configured for {provider_label}. {provider_label} classification skipped.")
+        log.error(f"No {provider_label} models configured. {provider_label} classification skipped.")
         return None
-
-    call_fn = _call_gemini_model if provider == "gemini" else _call_openrouter_model
 
     for idx, model in enumerate(models):
         has_more_options = (idx < len(models) - 1) or has_fallback_provider
         if idx > 0:
             log.warning(
-                f"{provider_label} model '{models[idx - 1]}' failed; trying next model '{model}' ({idx + 1}/{len(models)})."
+                f"{provider_label} model '{models[idx - 1]}' failed; "
+                f"trying next model in sequence ({idx + 1}/{len(models)}): '{model}'."
             )
-        results = call_fn(
+        results = call_model_fn(
             system_prompt,
             user_prompt,
             model=model,
@@ -321,6 +336,18 @@ def _query_provider_model_sequence(provider, system_prompt, user_prompt, has_fal
             return results
 
     return None
+
+
+def _call_openrouter_api(system_prompt, user_prompt, has_fallback_provider=False):
+    return _call_provider_model_sequence(
+        "openrouter", system_prompt, user_prompt, has_fallback_provider=has_fallback_provider
+    )
+
+
+def _call_gemini_api(system_prompt, user_prompt, has_fallback_provider=False):
+    return _call_provider_model_sequence(
+        "gemini", system_prompt, user_prompt, has_fallback_provider=has_fallback_provider
+    )
 
 
 def classify_batch(candidates):
@@ -397,9 +424,9 @@ Return only valid JSON using this schema:
         has_fallback_provider = any(_provider_has_key(p) for p in provider_chain[idx + 1:])
         if idx > 0:
             log.warning(
-                f"Primary LLM provider exhausted all models; falling back to {_provider_display_name(provider)}."
+                f"Primary LLM provider exhausted all models in sequence; falling back to {_provider_display_name(provider)}."
             )
-        results = _query_provider_model_sequence(
+        results = _call_provider_model_sequence(
             provider,
             system_prompt,
             user_prompt,
