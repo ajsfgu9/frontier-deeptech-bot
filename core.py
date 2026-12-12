@@ -113,11 +113,9 @@ LLM_MODEL_MAX_RETRIES = max(1, get_int("LLM_MODEL_MAX_RETRIES", 2))
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-v4-flash").strip()
-OPENROUTER_FALLBACK_MODELS = os.getenv("OPENROUTER_FALLBACK_MODELS", "").strip()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-GEMINI_FALLBACK_MODELS = os.getenv("GEMINI_FALLBACK_MODELS", "").strip()
 
 # Safer default: fetch every 10 minutes, not every minute.
 FETCH_MINUTES = get_int("FETCH_MINUTES", 10)
