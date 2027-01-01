@@ -38,7 +38,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("frontier_deeptech_bot")
 
-_BOT_TOKEN_URL_RE = re.compile(r"(/bot)([^/\s'\"?]+)")
+_BOT_TOKEN_URL_RE = re.compile(r"(/bot)(\d+(?::|%3A)[^/\s'\"?]+)", re.IGNORECASE)
 
 
 def is_real_api_key(key):
@@ -76,6 +76,8 @@ class SecretRedactionFilter(logging.Filter):
             if scrubbed != rendered:
                 record.msg = scrubbed
                 record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
             if record.exc_text:
                 record.exc_text = redact_secrets(record.exc_text)
         except Exception:
@@ -88,6 +90,7 @@ log.addFilter(_secret_filter)
 logging.root.addFilter(_secret_filter)
 for _root_handler in logging.root.handlers:
     _root_handler.addFilter(_secret_filter)
+logging.lastResort.addFilter(_secret_filter)  # prints for loggers without a handler, such as APScheduler's
 
 # =========================
 # Environment helpers

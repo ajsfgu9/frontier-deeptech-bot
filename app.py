@@ -1095,8 +1095,12 @@ def main():
             f"(queue ≥{QUEUE_FLUSH_LIMIT} or {FORCE_FLUSH_MINUTES} min stale triggers a flush)."
         )
 
-    run_pipeline()
-    send_digest()
+    try:
+        run_pipeline()
+        send_digest()
+    except Exception:
+        # Ending here would restart the container, restore the same queue and fail again.
+        log.exception("First run failed; the scheduler keeps going.")
 
     class SilentExecutorsFilter(logging.Filter):
         def filter(self, record):
