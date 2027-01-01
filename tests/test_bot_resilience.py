@@ -213,6 +213,38 @@ class TestFrontierDeeptechResilience(unittest.TestCase):
         self.assertEqual(rows["https://example.com/d-1"], -1)
         self.assertEqual(rows["https://example.com/d-2"], 1)
 
+    def test_account_errors_leave_alerts_and_digest_pending(self):
+        for n, score in enumerate((9.0, 7.2)):
+            core.insert_item({"title": f"Story {n}", "url": f"https://example.com/t-{n}", "relevance_score": score})
+        answers = ((401, "Unauthorized"), (403, "Forbidden: bot was kicked"), (400, "Bad Request: chat not found"))
+        for code, text in answers:
+            with self.subTest(text), patch.multiple(
+                core, TELEGRAM_BOT_TOKEN="1:test", TELEGRAM_CHAT_ID="1"
+            ), patch.object(core.time, "sleep"), patch.object(
+                core.requests, "post", return_value=MagicMock(status_code=code, text=text)
+            ) as post:
+                core.flush_pending_alerts()
+                core.send_digest()
+                self.assertTrue(post.called)
+                rows = core.connect_db().execute("SELECT sent_alert, digest_sent FROM items").fetchall()
+                self.assertEqual([tuple(row) for row in rows], [(0, 0), (0, 0)])
+
+    def test_refused_alert_is_skipped_only_if_telegram_takes_others(self):
+        def send(message, **kwargs):
+            return (False, True) if "Refused" in message else (True, False)
+
+        def status(title):
+            return core.connect_db().execute("SELECT sent_alert FROM items WHERE title = ?", (title,)).fetchone()[0]
+
+        alert = {"relevance_score": 9.0}
+        core.insert_item({**alert, "title": "Refused", "url": "https://example.com/refused"})
+        with patch.object(core, "send_telegram", side_effect=send):
+            core.flush_pending_alerts()
+            self.assertEqual(status("Refused"), 0)
+            core.insert_item({**alert, "title": "Accepted", "url": "https://example.com/accepted"})
+            core.flush_pending_alerts()
+        self.assertEqual((status("Refused"), status("Accepted")), (-1, 1))
+
     def test_fingerprint_ttl_and_stub_upgrade(self):
         stub = {
             "title": "Weekly Deep-Tech Column",
