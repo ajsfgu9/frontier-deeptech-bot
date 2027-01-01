@@ -1,3 +1,4 @@
+import calendar
 import os
 import time
 import json
@@ -550,6 +551,12 @@ def _update_feed_cache_headers(feed_url, response_headers):
         }
 
 
+def _forget_feed_cache_headers(feed_url):
+    """Ask for the whole feed next time, not only if it changed."""
+    with _feed_state_lock:
+        FEED_CACHE_HEADERS.pop(feed_url, None)
+
+
 def ensure_db_directory():
     directory = os.path.dirname(DB_PATH)
     if directory:
@@ -888,15 +895,18 @@ def processed_fingerprint_exists(content_fingerprint, item=None):
     return True
 
 
-def is_url_known(url):
-    """Fast check used by RSS pagination to skip already-processed entries without wasting cap slots."""
+def is_url_known(url, item=None):
+    """Fast check used by RSS pagination to skip already-processed entries without wasting cap slots.
+
+    With the item, a story that was judged by its headline alone counts as new once its text is there.
+    """
     norm = normalize_url(url)
     if not norm:
         return True
     with _queue_lock:
-        if cache_entry_blocks(SEEN_URLS_CACHE.get(norm)):
+        if cache_entry_blocks(SEEN_URLS_CACHE.get(norm), item=item):
             return True
-    return processed_url_exists(norm)
+    return processed_url_exists(norm, item=item)
 
 
 def mark_url_processed(item, status):

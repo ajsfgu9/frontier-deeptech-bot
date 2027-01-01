@@ -263,6 +263,64 @@ class TestFrontierDeeptechResilience(unittest.TestCase):
         self.assertEqual(len(items), 2)
         self.assertIn("sulfide-based solid electrolyte", items[0]["raw_summary"])
 
+    def _read_feed(self, *versions):
+        """How many stories each round reads, with one version of the feed per round. A version is a list of
+        (number, age in days). Like a real server, this one answers 304 as long as the feed is the same."""
+        counts = []
+        for version in versions:
+            etag = f'"{hash(tuple(version))}"'
+            entries = "".join(
+                f"<item><title>Post {n}</title><link>https://example.com/post-{n}</link>"
+                f"<pubDate>{core.utc_now() - dt.timedelta(days=age):%a, %d %b %Y %H:%M:%S GMT}</pubDate></item>"
+                for n, age in version
+            )
+            body = f"<rss version='2.0'><channel>{entries}</channel></rss>".encode()
+
+            def get(url, headers, **kwargs):
+                if headers.get("If-None-Match") == etag:
+                    return MagicMock(status_code=304, headers={})
+                return MagicMock(status_code=200, headers={"ETag": etag}, content=body)
+
+            with patch.object(fetchers, "fetch_rss_with_tls_fallback", side_effect=get):
+                items = fetchers.fetch_standard_rss("https://example.com/feed", max_items=12)
+            for item in items:
+                core.mark_url_processed(item, "rejected")
+            counts.append(len(items))
+        return counts
+
+    def test_busy_feed_is_read_over_several_rounds(self):
+        posts = [(n, 0) for n in range(30)]
+        self.assertEqual(self._read_feed(posts, posts, posts, posts), [12, 12, 6, 0])
+
+    def test_old_posts_further_down_are_not_news(self):
+        posts = [(n, 1) for n in range(12)] + [(n, 200) for n in range(12, 50)]
+        self.assertEqual(self._read_feed(posts, [(99, 0)] + posts), [12, 1])
+
+    def test_error_page_with_etag_does_not_count_as_a_healthy_feed(self):
+        url = "https://example.com/blocked-feed"
+        page = MagicMock(status_code=200, headers={"ETag": '"x"'}, content=b"<html><title>Just a moment...</title></html>")
+        with patch.object(fetchers, "fetch_rss_with_tls_fallback", return_value=page), patch.object(
+            fetchers, "safe_http_get", side_effect=OSError("no archived copy")
+        ):
+            result = fetchers.fetch_standard_rss(url, return_result=True)
+        self.assertEqual(result.status, core.RSSFetchStatus.ERROR)
+        self.assertFalse(core._get_feed_cache_headers(url), "the next round would get a 304 and call the feed healthy")
+
+    def test_feed_that_mentions_a_block_page_is_still_a_feed(self):
+        feed = (
+            b"<rss version='2.0'><channel><item><title>Just a moment... how bot checks work</title>"
+            b"<link>https://example.com/bot-checks</link></item></channel></rss>"
+        )
+        answer = MagicMock(status_code=200, headers={}, content=feed)
+        with patch.object(fetchers, "fetch_rss_with_tls_fallback", return_value=answer):
+            self.assertEqual(len(fetchers.fetch_standard_rss("https://example.com/feed-2")), 1)
+
+    def test_headline_only_story_counts_as_new_once_its_text_is_there(self):
+        url = "https://example.com/short-then-long"
+        core.mark_url_processed({"title": "Story", "url": url, "raw_summary": ""}, "rejected_stub")
+        self.assertTrue(core.is_url_known(url, item={"title": "Story", "raw_summary": ""}))
+        self.assertFalse(core.is_url_known(url, item={"title": "Story", "raw_summary": "Measured figures. " * 20}))
+
     def test_snippet_skips_binary_content_type(self):
         resp = MagicMock()
         resp.status_code = 200
