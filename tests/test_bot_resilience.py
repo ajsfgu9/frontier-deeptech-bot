@@ -217,6 +217,7 @@ class TestFrontierDeeptechResilience(unittest.TestCase):
         snippet = fetchers.fetch_webpage_summary_snippet(session, "https://example.com/huge.bin")
         self.assertEqual(snippet, "")
         resp.iter_content.assert_not_called()
+        self.assertEqual(resp.raw.mock_calls, [], "the body must stay unread")
 
 
 if __name__ == "__main__":
