@@ -62,6 +62,13 @@ class TestFrontierDeeptechResilience(unittest.TestCase):
         cleaned = core.clean_text(raw)
         self.assertEqual(cleaned, "Achieves 2x gain when x < 5 and y > 2")
 
+    def test_clean_text_removes_only_real_tags(self):
+        for text in ("for n<N the link runs at >1 TB/s", "std::vector<int> beats List<String>", "a <b and c> d"):
+            self.assertEqual(core.clean_text(text), text)
+        markup = '<p class="lead">A &lt;b&gt;bold&lt;/b&gt; claim<br/> with a <a href="https://example.com/?a=1">link</a></p>'
+        self.assertEqual(core.clean_text(markup), "A bold claim with a link")
+        self.assertEqual(core.clean_text("half an emoji \ud83d here"), "half an emoji here")
+
     def test_parse_valid_score_rejects_out_of_range(self):
         self.assertEqual(core.parse_valid_score(8.5), 8.5)
         self.assertIsNone(core.parse_valid_score(85))
