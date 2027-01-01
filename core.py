@@ -349,6 +349,7 @@ NO_HOMEPAGE_FALLBACK_HOSTS = {
 # ==========================================
 
 CANDIDATE_QUEUE: list = []
+QUEUE_OVERFLOW = threading.Event()  # set while pending_queue holds stories that did not fit into CANDIDATE_QUEUE
 SEEN_URLS_CACHE: dict = {}
 SEEN_FINGERPRINTS_CACHE: dict = {}
 _queue_lock = Lock()
@@ -734,7 +735,7 @@ def db_enqueue_pending(items):
                 (
                     url,
                     item_fingerprint(item),
-                    json.dumps(item, ensure_ascii=False),
+                    storable_text(json.dumps(item, ensure_ascii=False)),
                     item["_enqueued_at"],
                     int(item.get("_retry_count", 0)),
                 )
@@ -768,49 +769,50 @@ def db_remove_pending(urls):
         log.warning(f"Could not remove pending_queue items: {redact_secrets(repr(exc))}")
 
 
-def db_update_pending_retry(url, retry_count):
-    if not url:
-        return
-    try:
-        conn = connect_db()
-        cur = conn.cursor()
-        cur.execute(
-            "UPDATE pending_queue SET retry_count = ? WHERE url = ?",
-            (int(retry_count), normalize_url(url)),
-        )
-        conn.commit()
-    except Exception as exc:
-        log.warning(f"Could not update pending_queue retry_count: {redact_secrets(repr(exc))}")
-
-
 def load_pending_queue():
-    """Reload unexpired queued items from SQLite on startup and prune expired rows."""
+    """Fill the free places of CANDIDATE_QUEUE from SQLite, oldest first, and prune expired rows.
+
+    Runs on startup, and after a flush as long as QUEUE_OVERFLOW is set.
+    """
     cutoff = (utc_now() - dt.timedelta(hours=QUEUE_ITEM_TTL_HOURS)).isoformat()
     loaded = 0
     expired_count = 0
+    QUEUE_OVERFLOW.clear()
     try:
         conn = connect_db()
         cur = conn.cursor()
         cur.execute("DELETE FROM pending_queue WHERE enqueued_at < ?", (cutoff,))
         expired_count = cur.rowcount or 0
-        cur.execute("SELECT payload_json, enqueued_at, retry_count FROM pending_queue ORDER BY enqueued_at ASC")
+        # judged, but the bot stopped before it could remove the row
+        cur.execute(
+            """
+            DELETE FROM pending_queue WHERE EXISTS (
+                SELECT 1 FROM processed_urls
+                WHERE processed_urls.url = pending_queue.url AND last_seen_at >= enqueued_at
+            )
+            """
+        )
+        cur.execute("SELECT url, payload_json, enqueued_at, retry_count FROM pending_queue ORDER BY enqueued_at ASC")
         rows = cur.fetchall()
         conn.commit()
     except Exception as exc:
+        QUEUE_OVERFLOW.set()
         log.warning(f"Could not load pending_queue from SQLite: {redact_secrets(repr(exc))}")
         return 0
 
     now = utc_now()
     with _queue_lock:
+        waiting = {item.get("url") for item in CANDIDATE_QUEUE}
         for row in rows:
+            url = row["url"]
+            if url in waiting:
+                continue
             if len(CANDIDATE_QUEUE) >= CANDIDATE_QUEUE_MAX:
+                QUEUE_OVERFLOW.set()
                 break
             try:
                 item = json.loads(row["payload_json"])
             except Exception:
-                continue
-            url = normalize_url(item.get("url", ""))
-            if not url or cache_entry_blocks(SEEN_URLS_CACHE.get(url), item=item):
                 continue
             item["url"] = url
             fp = item_fingerprint(item)
@@ -960,8 +962,16 @@ def mark_url_processed(item, status):
 
 
 def insert_item(item, sent_alert=0, digest_sent=0):
+    """Store an accepted story. Returns False if its address or its title is already there: the headline-only
+    and the full version of a story can both have been waiting for the LLM."""
     conn = connect_db()
     cur = conn.cursor()
+    fp = item_fingerprint(item)
+    if fp:
+        cutoff = (utc_now() - dt.timedelta(days=FINGERPRINT_TTL_DAYS)).isoformat()
+        cur.execute("SELECT 1 FROM items WHERE content_fingerprint = ? AND created_at >= ? LIMIT 1", (fp, cutoff))
+        if cur.fetchone():
+            return False
     try:
         cur.execute(
             """
@@ -976,7 +986,7 @@ def insert_item(item, sent_alert=0, digest_sent=0):
             """,
             (
                 normalize_url(item.get("url", "")),
-                item_fingerprint(item),
+                fp,
                 item.get("title", ""),
                 item.get("source", ""),
                 item.get("source_type", ""),
