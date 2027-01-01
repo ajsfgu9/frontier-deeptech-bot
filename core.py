@@ -11,7 +11,7 @@ import logging
 import threading
 from collections import defaultdict, deque, namedtuple
 from threading import Lock
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl, urlencode as encode_query
 
 import requests

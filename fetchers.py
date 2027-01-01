@@ -34,8 +34,8 @@ def _fetch_arxiv_atom(url, max_retries=3, timeout=45):
             )
             resp.raise_for_status()
             parsed = feedparser.parse(resp.content)
-            if parsed.bozo and not parsed.entries:
-                raise ValueError(f"feedparser bozo with no entries: {parsed.bozo_exception}")
+            if not parsed.entries:  # also without a parser error: arXiv now and then answers with an empty page
+                raise ValueError(f"arXiv answer has no entries: {parsed.get('bozo_exception')}")
             return parsed.entries
         except Exception as exc:
             last_exc = exc
@@ -43,7 +43,7 @@ def _fetch_arxiv_atom(url, max_retries=3, timeout=45):
             if attempt < max_retries - 1:
                 time.sleep(2 ** attempt)
     log.error(f"arXiv combined fetch failed after {max_retries} attempts: {redact_secrets(repr(last_exc))}")
-    return []
+    return None
 
 
 def _parse_arxiv_entry(entry, category):
@@ -96,7 +96,9 @@ def fetch_arxiv():
     url = "https://export.arxiv.org/api/query?" + urlencode(params)
 
     raw_entries = _fetch_arxiv_atom(url)
-    if not raw_entries:
+    if raw_entries is None:
+        with _arxiv_poll_lock:
+            _last_arxiv_fetch_at = None  # failed: try again next round instead of after ARXIV_POLL_MINUTES
         return items
 
     buckets = {cat: [] for cat in ARXIV_CATEGORIES}
@@ -234,6 +236,9 @@ def _fetch_rss_feed_document(feed_url, source_label=None):
 
     try:
         response = fetch_rss_with_tls_fallback(feed_url, request_headers, timeout=25)
+        if response.status_code in (401, 403, 404) and request_headers.pop("Authorization", None):
+            log.warning(f"GitHub refused GITHUB_TOKEN for {source_label or feed_url}; reading the public feed without it.")
+            response = fetch_rss_with_tls_fallback(feed_url, request_headers, timeout=25)
         live_status = response.status_code
         if response.status_code == 304:
             not_modified = True
