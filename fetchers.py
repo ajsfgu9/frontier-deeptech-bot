@@ -1,7 +1,10 @@
 from core import *
 from core import _feed_state_lock, _get_feed_cache_headers, _update_feed_cache_headers
 from scrapers import (
+    DEDICATED_SCRAPERS,
     fetch_rss_with_tls_fallback,
+    is_block_page,
+    safe_http_get,
     scrape_single_html_target as _scrape_single_html_target_impl,
 )
 
@@ -13,19 +16,19 @@ from scrapers import (
 ARXIV_HEADERS = {
     "User-Agent": "frontier-deeptech-trend-bot/1.0 (contact: your-real-email@example.com)"
 }
+ARXIV_MAX_RESULTS_HARD_LIMIT = 2000
+
+_arxiv_poll_lock = Lock()
+_last_arxiv_fetch_at = None
 
 
-def _fetch_arxiv_atom(url, max_retries=3, timeout=15):
+def _fetch_arxiv_atom(url, max_retries=3, timeout=45):
     """Direct fetch + parse of the arXiv Atom API, bypassing fetch_standard_rss
-    so category tags survive (fetch_standard_rss normalizes entries down to
-    title/url/summary and drops <category> tags, which is what caused every
-    bucket to come back 0/20 the first time this was tried). Minimal
-    retry/backoff since we lose fetch_standard_rss's shared resilience
-    wrapper (Wayback fallback, cooldown, conditional GET) for this source."""
+    so category tags survive."""
     last_exc = None
     for attempt in range(max_retries):
         try:
-            resp = requests.get(url, headers=ARXIV_HEADERS, timeout=timeout)
+            resp = safe_http_get(url, headers=ARXIV_HEADERS, timeout=(10, timeout), max_bytes=10 * 1024 * 1024)
             resp.raise_for_status()
             parsed = feedparser.parse(resp.content)
             if parsed.bozo and not parsed.entries:
@@ -33,17 +36,16 @@ def _fetch_arxiv_atom(url, max_retries=3, timeout=15):
             return parsed.entries
         except Exception as exc:
             last_exc = exc
-            log.warning(f"arXiv fetch attempt {attempt + 1}/{max_retries} failed: {repr(exc)}")
+            log.warning(f"arXiv fetch attempt {attempt + 1}/{max_retries} failed: {redact_secrets(repr(exc))}")
             if attempt < max_retries - 1:
-                time.sleep(2 ** attempt)  # 1s, 2s, 4s
-    log.error(f"arXiv combined fetch failed after {max_retries} attempts: {repr(last_exc)}")
+                time.sleep(2 ** attempt)
+    log.error(f"arXiv combined fetch failed after {max_retries} attempts: {redact_secrets(repr(last_exc))}")
     return []
 
 
 def _parse_arxiv_entry(entry, category):
     """Field names here MUST match what fetch_and_enqueue()/insert_item()
-    expect (url, source, source_type, published_at, raw_summary) — NOT the
-    raw feedparser/Atom names (link, published, summary)."""
+    expect (url, source, source_type, published_at, raw_summary)."""
     return {
         "title": clean_text(entry.get("title", "")),
         "url": normalize_url(entry.get("link", "")),
@@ -57,13 +59,29 @@ def _parse_arxiv_entry(entry, category):
 
 def fetch_arxiv():
     """Fetch ARXIV_RESULTS_PER_CATEGORY items for each configured category
-    in a single combined API call."""
+    in a single combined API call, respecting arXiv's max_results <= 2000 limit
+    and ARXIV_POLL_MINUTES polling throttle."""
+    global _last_arxiv_fetch_at
     items = []
     if not ENABLE_ARXIV or not ARXIV_CATEGORIES:
         return items
 
+    now = utc_now()
+    with _arxiv_poll_lock:
+        if _last_arxiv_fetch_at is not None:
+            elapsed_min = (now - _last_arxiv_fetch_at).total_seconds() / 60.0
+            if elapsed_min < ARXIV_POLL_MINUTES:
+                log.debug(
+                    f"arXiv: skipping poll ({elapsed_min:.1f}m < ARXIV_POLL_MINUTES={ARXIV_POLL_MINUTES}m)."
+                )
+                return items
+        _last_arxiv_fetch_at = now
+
     combined_query = "(" + " OR ".join(f"cat:{c}" for c in ARXIV_CATEGORIES) + ")"
-    max_results = ARXIV_RESULTS_PER_CATEGORY * len(ARXIV_CATEGORIES) * 10
+    max_results = min(
+        ARXIV_MAX_RESULTS_HARD_LIMIT,
+        max(1, ARXIV_RESULTS_PER_CATEGORY * len(ARXIV_CATEGORIES) * 8),
+    )
 
     params = {
         "search_query": combined_query,
@@ -101,12 +119,12 @@ def _fetch_hn_item(session, story_id):
         response = session.get(
             f"https://hacker-news.firebaseio.com/v0/item/{story_id}.json",
             headers=REQUEST_HEADERS,
-            timeout=20,
+            timeout=(8, 15),
         )
         if response.status_code != 200:
             return None
         hit = response.json() or {}
-        if hit.get("type") != "story":
+        if hit.get("type") != "story" or hit.get("deleted") or hit.get("dead"):
             return None
 
         title = clean_text(hit.get("title", ""))
@@ -128,7 +146,7 @@ def _fetch_hn_item(session, story_id):
             "raw_summary": f"Newest Hacker News story. Points: {points}. Comments: {comments}. Text: {text[:1200]}",
         }
     except Exception as exc:
-        log.error(f"HN item {story_id} exception: {repr(exc)}")
+        log.error(f"HN item {story_id} exception: {redact_secrets(repr(exc))}")
         return None
 
 
@@ -141,14 +159,14 @@ def fetch_hackernews():
         ids_response = requests.get(
             "https://hacker-news.firebaseio.com/v0/newstories.json",
             headers=REQUEST_HEADERS,
-            timeout=30,
+            timeout=(10, 20),
         )
         if ids_response.status_code != 200:
             log.warning(f"HN newest IDs failure: {ids_response.status_code} {ids_response.text[:300]}")
             return items
         story_ids = ids_response.json()[:HN_NEW_STORIES_PER_RUN]
     except Exception as exc:
-        log.error(f"HN newest IDs exception: {repr(exc)}")
+        log.error(f"HN newest IDs exception: {redact_secrets(repr(exc))}")
         return items
 
     last_seen_id = get_hn_high_water_mark()
@@ -184,224 +202,230 @@ def fetch_techmeme():
 
 
 def _fetch_rss_feed_document(feed_url, source_label=None):
-  """Shared conditional-GET + cooldown + Wayback RSS/Atom retrieval core.
+    """Shared conditional-GET + cooldown + Wayback RSS/Atom retrieval core.
 
-  Returns a tuple ``(feed, status)`` where ``status`` is one of
-  ``RSSFetchStatus.{OK, NOT_MODIFIED, COOLDOWN, ERROR}``.
-  """
-  # 1. Early exit: if on cooldown, skip live attempt without triggering fallbacks
-  if feed_should_skip_live(feed_url):
-    log.info(
-        f"RSS feed on cooldown, skipping attempt: {source_label or feed_url}"
-    )
-    return None, RSSFetchStatus.COOLDOWN
+    Returns a tuple ``(feed, status)`` where ``status`` is one of
+    ``RSSFetchStatus.{OK, NOT_MODIFIED, COOLDOWN, ERROR}``.
+    """
+    if feed_should_skip_live(feed_url):
+        log.info(
+            f"RSS feed on cooldown, skipping attempt: {source_label or feed_url}"
+        )
+        return None, RSSFetchStatus.COOLDOWN
 
-  feed = None
-  raw_content = None
-  live_status = None
-  not_modified = False
+    feed = None
+    raw_content = None
+    live_status = None
+    not_modified = False
 
-  # 2. Build request headers with cached ETag / Last-Modified
-  request_headers = dict(REQUEST_HEADERS)
-  cached_headers = _get_feed_cache_headers(feed_url)
-  if cached_headers.get("etag"):
-    request_headers["If-None-Match"] = cached_headers["etag"]
-  if cached_headers.get("last_modified"):
-    request_headers["If-Modified-Since"] = cached_headers["last_modified"]
+    request_headers = dict(REQUEST_HEADERS)
+    feed_host = urlsplit(feed_url).netloc.lower().lstrip("www.")
+    if feed_host in ("github.com", "api.github.com") and is_real_api_key(GITHUB_TOKEN):
+        request_headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
 
-  # 3. Live HTTP request (auto-escalates 403 to browser TLS impersonation)
-  try:
-    response = fetch_rss_with_tls_fallback(feed_url, request_headers, timeout=35)
-    live_status = response.status_code
-    if response.status_code == 304:
-      not_modified = True
-      _update_feed_cache_headers(feed_url, getattr(response, "headers", None))
-    elif response.status_code == 200:
-      raw_content = response.content
-      _update_feed_cache_headers(feed_url, getattr(response, "headers", None))
-    else:
-      log.info(
-          f"RSS live fetch failed for {source_label or feed_url}:"
-          f" {response.status_code}"
-      )
-  except requests.exceptions.Timeout:
-    log.info(f"RSS timeout for {source_label or feed_url}.")
-  except Exception as exc:
-    log.info(f"RSS requests issue for {source_label or feed_url}: {repr(exc)}")
+    cached_headers = _get_feed_cache_headers(feed_url)
+    if cached_headers.get("etag"):
+        request_headers["If-None-Match"] = cached_headers["etag"]
+    if cached_headers.get("last_modified"):
+        request_headers["If-Modified-Since"] = cached_headers["last_modified"]
 
-  # 4. Handle 304 Not Modified (healthy feed, no new items since last poll)
-  if not_modified:
-    feed_record_result(feed_url, success=True)
-    return None, RSSFetchStatus.NOT_MODIFIED
-
-  # 5. Parse live response
-  if raw_content:
     try:
-      feed = feedparser.parse(raw_content)
+        response = fetch_rss_with_tls_fallback(feed_url, request_headers, timeout=25)
+        live_status = response.status_code
+        if response.status_code == 304:
+            not_modified = True
+            _update_feed_cache_headers(feed_url, getattr(response, "headers", None))
+        elif response.status_code == 200:
+            raw_content = response.content
+            _update_feed_cache_headers(feed_url, getattr(response, "headers", None))
+        else:
+            log.warning(
+                f"RSS live fetch failed for {source_label or feed_url}: HTTP {response.status_code}"
+            )
+    except requests.exceptions.Timeout:
+        log.warning(f"RSS timeout for {source_label or feed_url}.")
     except Exception as exc:
-      log.info(f"RSS feedparser parsing issue for {feed_url}: {repr(exc)}")
-      feed = None
+        log.warning(f"RSS requests issue for {source_label or feed_url}: {redact_secrets(repr(exc))}")
 
-  # 6. Record live attempt result
-  live_entries_ok = bool(feed and getattr(feed, "entries", None))
-  feed_record_result(feed_url, success=live_entries_ok)
+    if not_modified:
+        feed_record_result(feed_url, success=True)
+        return None, RSSFetchStatus.NOT_MODIFIED
 
-  # 7. Fallback to Wayback Machine only if live fetch produced no entries
-  if not live_entries_ok:
-    reason = (
-        "blocked/challenge page or malformed feed"
-        if raw_content is not None
-        else f"status {live_status or 'request failed'}"
-    )
-    log.info(
-        f"RSS live path yielded no entries for {source_label or feed_url}"
-        f" ({reason}). Trying Wayback Machine..."
-    )
-    try:
-      wb_api_url = f"https://archive.org/wayback/available?url={feed_url}"
-      wb_resp = requests.get(wb_api_url, timeout=15)
-      if wb_resp.status_code == 200:
-        snapshots = wb_resp.json().get("archived_snapshots", {})
-        if "closest" in snapshots and snapshots["closest"].get("available"):
-          snapshot_url = re.sub(
-              r"/web/(\d+)/",
-              r"/web/\1id_/",
-              snapshots["closest"]["url"].replace("http://", "https://"),
-          )
-          log.info(
-              f"Wayback snapshot found for {source_label or feed_url}."
-              " Fetching..."
-          )
-          snap_resp = requests.get(
-              snapshot_url, headers=REQUEST_HEADERS, timeout=30
-          )
-          if snap_resp.status_code == 200:
-            wb_feed = feedparser.parse(snap_resp.content)
-            if getattr(wb_feed, "entries", None):
-              feed = wb_feed
-    except Exception as wb_exc:
-      log.info(
-          f"Wayback Machine RSS fallback failed for {feed_url}: {repr(wb_exc)}"
-      )
+    if raw_content:
+        sample_text = raw_content[:2048].decode("utf-8", errors="ignore")
+        if is_block_page(sample_text):
+            log.warning(f"RSS block/challenge page detected for {source_label or feed_url}.")
+            feed = None
+        else:
+            try:
+                feed = feedparser.parse(raw_content)
+            except Exception as exc:
+                log.warning(f"RSS feedparser parsing issue for {feed_url}: {redact_secrets(repr(exc))}")
+                feed = None
 
-  if not feed or not getattr(feed, "entries", None):
-    return None, RSSFetchStatus.ERROR
+    live_entries_ok = bool(feed and getattr(feed, "entries", None))
+    feed_record_result(feed_url, success=live_entries_ok)
 
-  return feed, RSSFetchStatus.OK
+    if not live_entries_ok:
+        reason = (
+            "blocked/challenge page or malformed feed"
+            if raw_content is not None
+            else f"status {live_status or 'request failed'}"
+        )
+        log.warning(
+            f"RSS live path yielded no entries for {source_label or feed_url}"
+            f" ({reason}). Trying Wayback Machine..."
+        )
+        try:
+            wb_api_url = f"https://archive.org/wayback/available?url={feed_url}"
+            wb_resp = safe_http_get(wb_api_url, timeout=(8, 12), max_bytes=256 * 1024)
+            if wb_resp.status_code == 200:
+                snapshots = wb_resp.json().get("archived_snapshots", {})
+                if "closest" in snapshots and snapshots["closest"].get("available"):
+                    snapshot_url = re.sub(
+                        r"/web/(\d+)/",
+                        r"/web/\1id_/",
+                        snapshots["closest"]["url"].replace("http://", "https://"),
+                    )
+                    log.info(
+                        f"Wayback snapshot found for {source_label or feed_url}. Fetching..."
+                    )
+                    snap_resp = safe_http_get(
+                        snapshot_url, headers=REQUEST_HEADERS, timeout=(10, 20), max_bytes=5 * 1024 * 1024
+                    )
+                    if snap_resp.status_code == 200:
+                        wb_feed = feedparser.parse(snap_resp.content)
+                        if getattr(wb_feed, "entries", None):
+                            feed = wb_feed
+        except Exception as wb_exc:
+            log.info(
+                f"Wayback Machine RSS fallback failed for {feed_url}: {redact_secrets(repr(wb_exc))}"
+            )
+
+    if not feed or not getattr(feed, "entries", None):
+        return None, RSSFetchStatus.ERROR
+
+    return feed, RSSFetchStatus.OK
 
 
 def fetch_standard_rss(
     feed_url, source_label=None, source_type="rss", max_items=25, return_result=False
 ):
-  """Fetch an RSS/Atom feed with browser headers, conditional GET,
-  cooldown tracking, and a Wayback Machine fallback.
-  """
-  max_items = max_items or 25
-  feed, status = _fetch_rss_feed_document(feed_url, source_label=source_label)
-  if status != RSSFetchStatus.OK or feed is None:
-    return RSSFetchResult([], status) if return_result else []
+    """Fetch an RSS/Atom feed with browser headers, conditional GET,
+    cooldown tracking, unseen-aware pagination past entry #12, and Wayback fallback.
+    """
+    max_items = max_items or 25
+    feed, status = _fetch_rss_feed_document(feed_url, source_label=source_label)
+    if status != RSSFetchStatus.OK or feed is None:
+        return RSSFetchResult([], status) if return_result else []
 
-  items = []
-  source_name = source_label or (
-      clean_text(feed.feed.get("title", feed_url))
-      if getattr(feed, "feed", None)
-      else feed_url
-  )
-  for entry in getattr(feed, "entries", [])[:max_items]:
-    title = clean_text(entry.get("title", ""))
-    link = normalize_url(entry.get("link", ""))
-    summary = clean_text(entry.get("summary", entry.get("description", "")))
+    items = []
+    valid_entries_seen = 0
+    source_name = source_label or (
+        clean_text(feed.feed.get("title", feed_url))
+        if getattr(feed, "feed", None)
+        else feed_url
+    )
+    scan_limit = max(max_items * 5, 100)
+    for entry in getattr(feed, "entries", [])[:scan_limit]:
+        title = clean_text(entry.get("title", ""))
+        link = normalize_url(entry.get("link", ""))
+        if not title or not link:
+            continue
+        valid_entries_seen += 1
+        if is_url_known(link):
+            continue
 
-    if not title or not link:
-      continue
+        summary = clean_text(entry.get("summary", entry.get("description", "")))
+        items.append({
+            "title": title,
+            "url": link,
+            "source": f"RSS / {source_name}",
+            "source_type": source_type,
+            "published_at": entry.get(
+                "published", entry.get("updated", utc_now().isoformat())
+            ),
+            "raw_summary": summary[:2200],
+        })
+        if len(items) >= max_items:
+            break
 
-    items.append({
-        "title": title,
-        "url": link,
-        "source": f"RSS / {source_name}",
-        "source_type": source_type,
-        "published_at": entry.get(
-            "published", entry.get("updated", utc_now().isoformat())
-        ),
-        "raw_summary": summary[:2200],
-    })
-
-  final_status = RSSFetchStatus.OK if items else RSSFetchStatus.EMPTY
-  return RSSFetchResult(items, final_status) if return_result else items
+    final_status = RSSFetchStatus.OK if valid_entries_seen > 0 else RSSFetchStatus.EMPTY
+    return RSSFetchResult(items, final_status) if return_result else items
 
 
 def fetch_standard_rss_2(
     feed_url, source_label=None, source_type="custom_rss", max_items=None, return_result=False
 ):
-  """Enriched RSS/Atom fetcher: extracts <content:encoded>, tags/categories,
-  author, and handles stubs.
-  """
-  max_items = max_items or 25
-  feed, status = _fetch_rss_feed_document(feed_url, source_label=source_label)
-  if status != RSSFetchStatus.OK or feed is None:
-    return RSSFetchResult([], status) if return_result else []
+    """Enriched RSS/Atom fetcher: extracts <content:encoded>, tags/categories,
+    author, and handles stubs while scanning past already-seen entries."""
+    max_items = max_items or 25
+    feed, status = _fetch_rss_feed_document(feed_url, source_label=source_label)
+    if status != RSSFetchStatus.OK or feed is None:
+        return RSSFetchResult([], status) if return_result else []
 
-  items = []
-  source_name = source_label or (
-      clean_text(feed.feed.get("title", feed_url))
-      if getattr(feed, "feed", None)
-      else feed_url
-  )
-  session = requests.Session()
+    items = []
+    valid_entries_seen = 0
+    source_name = source_label or (
+        clean_text(feed.feed.get("title", feed_url))
+        if getattr(feed, "feed", None)
+        else feed_url
+    )
+    session = requests.Session()
+    scan_limit = max(max_items * 5, 100)
 
-  for entry in getattr(feed, "entries", [])[:max_items]:
-    title = clean_text(entry.get("title", ""))
-    link = normalize_url(entry.get("link", ""))
-    if not title or not link:
-      continue
+    for entry in getattr(feed, "entries", [])[:scan_limit]:
+        title = clean_text(entry.get("title", ""))
+        link = normalize_url(entry.get("link", ""))
+        if not title or not link:
+            continue
+        valid_entries_seen += 1
+        if is_url_known(link):
+            continue
 
-    body = ""
-    if "content" in entry and entry.content and isinstance(entry.content, list):
-      body = clean_text(
-          re.sub(r"<[^>]+>", " ", entry.content[0].get("value", ""))
-      )
-    if not body:
-      body = clean_text(
-          re.sub(
-              r"<[^>]+>", " ", entry.get("summary", entry.get("description", ""))
-          )
-      )
+        body = ""
+        if "content" in entry and entry.content and isinstance(entry.content, list):
+            body = clean_text(entry.content[0].get("value", ""))
+        if not body:
+            body = clean_text(entry.get("summary", entry.get("description", "")))
 
-    tags = []
-    if "tags" in entry and entry.tags:
-      for t in entry.tags:
-        term = clean_text(t.get("term", ""))
-        if term and term not in tags:
-          tags.append(term)
+        tags = []
+        if "tags" in entry and entry.tags:
+            for t in entry.tags:
+                term = clean_text(t.get("term", ""))
+                if term and term not in tags:
+                    tags.append(term)
 
-    author = clean_text(entry.get("author", entry.get("dc_creator", "")))
+        author = clean_text(entry.get("author", entry.get("dc_creator", "")))
 
-    if len(body) < 120 and link:
-      meta_snippet = fetch_webpage_summary_snippet(session, link, timeout=6)
-      if meta_snippet and len(meta_snippet) > len(body):
-        body = f"{body} (Lead: {meta_snippet})"
+        if len(body) < 120 and link:
+            meta_snippet = fetch_webpage_summary_snippet(session, link, timeout=6)
+            if meta_snippet and len(meta_snippet) > len(body):
+                body = f"{body} (Lead: {meta_snippet})" if body else meta_snippet
 
-    substance = []
-    if tags:
-      substance.append(f"Tags: {', '.join(tags[:6])}")
-    if author:
-      substance.append(f"Author: {author}")
-    if body:
-      substance.append(f"Summary: {body[:2200]}")
+        substance = []
+        if tags:
+            substance.append(f"Tags: {', '.join(tags[:6])}")
+        if author:
+            substance.append(f"Author: {author}")
+        if body:
+            substance.append(f"Summary: {body[:2200]}")
 
-    items.append({
-        "title": title,
-        "url": link,
-        "source": f"RSS / {source_name}",
-        "source_type": source_type,
-        "published_at": entry.get(
-            "published", entry.get("updated", utc_now().isoformat())
-        ),
-        "raw_summary": " | ".join(substance) if substance else title,
-    })
+        items.append({
+            "title": title,
+            "url": link,
+            "source": f"RSS / {source_name}",
+            "source_type": source_type,
+            "published_at": entry.get(
+                "published", entry.get("updated", utc_now().isoformat())
+            ),
+            "raw_summary": " | ".join(substance) if substance else title,
+        })
+        if len(items) >= max_items:
+            break
 
-  final_status = RSSFetchStatus.OK if items else RSSFetchStatus.EMPTY
-  return RSSFetchResult(items, final_status) if return_result else items
+    final_status = RSSFetchStatus.OK if valid_entries_seen > 0 else RSSFetchStatus.EMPTY
+    return RSSFetchResult(items, final_status) if return_result else items
 
 
 # =========================
@@ -414,81 +438,137 @@ def split_fallback_urls(url_value):
     return [part.strip() for part in raw.split(";;") if part.strip()]
 
 
+def _should_allow_homepage_fallback(feed_url):
+    """Avoid scraping generic platform homepages (e.g. github.com) when a sub-feed fails."""
+    parsed = urlsplit(str(feed_url or ""))
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    host = parsed.netloc.lower().lstrip("www.")
+    if host in NO_HOMEPAGE_FALLBACK_HOSTS:
+        return False
+    if host in DEDICATED_SCRAPERS:
+        return True
+    path_clean = parsed.path.strip("/").lower()
+    return path_clean in ("", "feed", "rss", "atom", "rss.xml", "feed.xml", "atom.xml", "index.xml", "rss.rss")
+
+
 def _fetch_feed_specs_common(specs, source_type, max_items_per_feed, rss_fetcher):
-  """Fetch a list of (label, url_spec) feeds, falling back to HTML scraping
-  ONLY when RSS genuinely fails — never when a feed returns HTTP 304 Not Modified
-  or is skipped due to cooldown.
-  """
-  items = []
-  for label, feed_url in specs:
-    total_for_label = 0
-    unchanged = False
-    skipped_cooldown = False
-    candidate_urls = split_fallback_urls(feed_url)
+    """Fetch a list of (label, url_spec) feeds, falling back to HTML scraping
+    ONLY when RSS genuinely fails on a single-publisher site — never on 304,
+    cooldown, or multi-tenant hosts like github.com.
+    """
+    items = []
+    for label, feed_url in specs:
+        total_for_label = 0
+        healthy_ok = False
+        unchanged = False
+        skipped_cooldown = False
+        candidate_urls = split_fallback_urls(feed_url)
 
-    for candidate_url in candidate_urls:
-      try:
-        result = rss_fetcher(
-            candidate_url,
-            source_label=label,
-            source_type=source_type,
-            max_items=max_items_per_feed,
-            return_result=True,
-        )
-        if result.status == RSSFetchStatus.NOT_MODIFIED:
-          log.info(
-              f"{source_type} feed: 0 new items from {label}"
-              " (HTTP 304 Not Modified; skipping fallback)"
-          )
-          unchanged = True
-          break
-        if result.status == RSSFetchStatus.COOLDOWN:
-          skipped_cooldown = True
-          continue
+        for candidate_url in candidate_urls:
+            try:
+                result = rss_fetcher(
+                    candidate_url,
+                    source_label=label,
+                    source_type=source_type,
+                    max_items=max_items_per_feed,
+                    return_result=True,
+                )
+                if result.status == RSSFetchStatus.NOT_MODIFIED:
+                    log.info(
+                        f"{source_type} feed: 0 new items from {label}"
+                        " (HTTP 304 Not Modified; skipping fallback)"
+                    )
+                    unchanged = True
+                    break
+                if result.status == RSSFetchStatus.COOLDOWN:
+                    skipped_cooldown = True
+                    continue
+                if result.status == RSSFetchStatus.OK:
+                    healthy_ok = True
 
-        fetched = result.items
-        log.info(f"{source_type} feed: {len(fetched)} items from {label}")
-        items.extend(fetched)
-        total_for_label += len(fetched)
-        if fetched:
-          break
-      except Exception as exc:
-        log.error(
-            f"{source_type} issue for {label} / {candidate_url}: {repr(exc)}"
-        )
+                fetched = result.items
+                log.info(f"{source_type} feed: {len(fetched)} new item(s) from {label}")
+                items.extend(fetched)
+                total_for_label += len(fetched)
+                if healthy_ok:
+                    break
+            except Exception as exc:
+                log.error(
+                    f"{source_type} issue for {label} / {candidate_url}: {redact_secrets(repr(exc))}"
+                )
 
-    if total_for_label == 0 and not unchanged and not skipped_cooldown and candidate_urls:
-      parsed_root = urlsplit(candidate_urls[0])
-      if parsed_root.scheme and parsed_root.netloc:
-        root_url = f"{parsed_root.scheme}://{parsed_root.netloc}/"
-        log.info(
-            f"{source_type}: RSS yielded 0 items for {label};"
-            f" falling back to HTML scraper on {root_url}"
-        )
-        scraped_fallback = scrape_single_html_target(label, root_url, max_items_per_feed)
-        items.extend(scraped_fallback)
-  return items
+        if (
+            total_for_label == 0
+            and not healthy_ok
+            and not unchanged
+            and not skipped_cooldown
+            and candidate_urls
+        ):
+            if _should_allow_homepage_fallback(candidate_urls[0]):
+                parsed_root = urlsplit(candidate_urls[0])
+                root_url = f"{parsed_root.scheme}://{parsed_root.netloc}/"
+                log.warning(
+                    f"{source_type}: RSS failed for {label};"
+                    f" falling back to HTML scraper on {root_url}"
+                )
+                scraped_fallback = scrape_single_html_target(label, root_url, max_items_per_feed)
+                items.extend(scraped_fallback)
+            else:
+                log.warning(
+                    f"{source_type}: RSS failed for {label} ({candidate_urls[0]}); "
+                    "skipping site-root HTML fallback to avoid unrelated homepage scraping."
+                )
+    return items
 
 
 def fetch_feed_specs(specs, source_type, max_items_per_feed):
-  return _fetch_feed_specs_common(
-      specs, source_type, max_items_per_feed, fetch_standard_rss
-  )
+    return _fetch_feed_specs_common(
+        specs, source_type, max_items_per_feed, fetch_standard_rss
+    )
 
 
 def fetch_feed_specs_2(specs, source_type, max_items_per_feed):
-  return _fetch_feed_specs_common(
-      specs, source_type, max_items_per_feed, fetch_standard_rss_2
-  )
+    return _fetch_feed_specs_common(
+        specs, source_type, max_items_per_feed, fetch_standard_rss_2
+    )
 
 
-def fetch_webpage_summary_snippet(session, url, timeout=6):
-    """Fallback scraper to grab OpenGraph or meta description for short stubs."""
+def fetch_webpage_summary_snippet(session, url, timeout=6, max_bytes=262144):
+    """Bounded streaming fallback scraper to grab OpenGraph or meta description for short stubs."""
     try:
-        resp = session.get(url, headers=REQUEST_HEADERS, timeout=timeout)
-        if resp.status_code != 200:
-            return ""
-        html_text = resp.text
+        with session.get(
+            url,
+            headers=REQUEST_HEADERS,
+            timeout=(min(timeout, 5), timeout),
+            stream=True,
+        ) as resp:
+            if resp.status_code != 200:
+                return ""
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if content_type and not any(
+                ct in content_type for ct in ("text/html", "application/xhtml", "text/plain")
+            ):
+                return ""
+            content_len = resp.headers.get("Content-Length")
+            if content_len:
+                try:
+                    if int(content_len) > 10 * 1024 * 1024:
+                        return ""
+                except ValueError:
+                    pass
+
+            chunks = []
+            total_read = 0
+            for chunk in resp.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                total_read += len(chunk)
+                if b"</head>" in chunk.lower() or total_read >= max_bytes:
+                    break
+            html_text = b"".join(chunks).decode("utf-8", errors="replace")
+
         og_match = re.search(
             r'<meta\s+[^>]*property=[\'"]og:description[\'"][^>]*content=[\'"]([^\'"]+)[\'"]',
             html_text,
@@ -542,7 +622,8 @@ def scrape_single_html_target(label, target, max_items=None):
 
 
 def fetch_universal_html_scrapers():
-    """Fetches and parses articles from all sites defined in HTML_SCRAPER_TARGETS."""
+    """Fetches and parses articles from all sites defined in HTML_SCRAPER_TARGETS
+    with per-target failure cooldowns."""
     if not ENABLE_HTML_SCRAPER:
         return []
 
@@ -550,11 +631,17 @@ def fetch_universal_html_scrapers():
     all_scraped_items = []
 
     for label, target in targets:
+        cooldown_key = f"html::{target}"
+        if feed_should_skip_live(cooldown_key):
+            log.info(f"html_scraper on cooldown, skipping '{label}'")
+            continue
         try:
             site_items = scrape_single_html_target(label, target, HTML_SCRAPER_MAX_ITEMS_PER_SITE)
+            feed_record_result(cooldown_key, success=bool(site_items))
             all_scraped_items.extend(site_items)
         except Exception as exc:
-            log.error(f"html_scraper error scraping '{label}': {repr(exc)}")
+            feed_record_result(cooldown_key, success=False)
+            log.error(f"html_scraper error scraping '{label}': {redact_secrets(repr(exc))}")
 
     return all_scraped_items
 
@@ -585,7 +672,7 @@ def fetch_sec_edgar():
     url = "https://efts.sec.gov/LATEST/search-index"
 
     try:
-        response = requests.get(url, params=params, headers=headers, timeout=35)
+        response = requests.get(url, params=params, headers=headers, timeout=(10, 25))
         if response.status_code != 200:
             log.warning(f"SEC EFTS issue: {response.status_code} {response.text[:160]}")
             return items
@@ -659,6 +746,6 @@ def fetch_sec_edgar():
 
         log.info(f"sec_edgar: {len(items)} frontier filings matched via EFTS ({start_dt} to {end_dt})")
     except Exception as exc:
-        log.error(f"SEC EDGAR EFTS exception: {repr(exc)}")
+        log.error(f"SEC EDGAR EFTS exception: {redact_secrets(repr(exc))}")
 
     return items

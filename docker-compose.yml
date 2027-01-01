@@ -8,6 +8,14 @@ services:
       - .env
     volumes:
       - bot-data:/app/data # SQLite DB + heartbeat file survive rebuilds/restarts
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+          pids: 100
     logging:
       driver: "json-file"
       options:

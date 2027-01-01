@@ -1,0 +1,221 @@
+import datetime as dt
+import os
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+import app
+import core
+import fetchers
+import scrapers
+
+
+class TestFrontierDeeptechResilience(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "test.db")
+        core.DB_PATH = self.db_path
+        app.DB_PATH = self.db_path
+        if hasattr(core._thread_local, "conn"):
+            try:
+                core._thread_local.conn.close()
+            except Exception:
+                pass
+            core._thread_local.conn = None
+        core.CANDIDATE_QUEUE.clear()
+        core.SEEN_URLS_CACHE.clear()
+        core.SEEN_FINGERPRINTS_CACHE.clear()
+        core.FEED_FAILURE_STATE.clear()
+        app._llm_backoff_until = None
+        app._llm_consecutive_outages = 0
+        app._last_llm_outage_alert_at = None
+        fetchers._last_arxiv_fetch_at = None
+        core.init_db()
+
+    def tearDown(self):
+        if hasattr(core._thread_local, "conn") and core._thread_local.conn is not None:
+            core._thread_local.conn.close()
+            core._thread_local.conn = None
+        self.tmpdir.cleanup()
+
+    def test_redact_secrets_strips_telegram_token_url(self):
+        msg = "HTTPSConnectionPool: Max retries exceeded with url: /bot123456:ABC-SECRET_TOKEN/sendMessage"
+        scrubbed = core.redact_secrets(msg)
+        self.assertNotIn("123456:ABC-SECRET_TOKEN", scrubbed)
+        self.assertIn("/bot<REDACTED>/sendMessage", scrubbed)
+
+    def test_escape_html_attr_preserves_query_entities_and_quotes(self):
+        raw_url = 'https://example.com/news?a=1&region=us&section=bio&copy=2&q="test"'
+        escaped = core.escape_html_attr(raw_url)
+        self.assertIn("&amp;region=us", escaped)
+        self.assertIn("&amp;section=bio", escaped)
+        self.assertIn("&amp;copy=2", escaped)
+        self.assertIn("&quot;test&quot;", escaped)
+        self.assertNotIn("®", escaped)
+        self.assertNotIn("§", escaped)
+        self.assertNotIn("©", escaped)
+
+    def test_clean_text_strips_html_without_eating_math_inequalities(self):
+        raw = "<p>Achieves <b>2x</b> gain when x < 5 and y > 2</p>"
+        cleaned = core.clean_text(raw)
+        self.assertEqual(cleaned, "Achieves 2x gain when x < 5 and y > 2")
+
+    def test_parse_valid_score_rejects_out_of_range(self):
+        self.assertEqual(core.parse_valid_score(8.5), 8.5)
+        self.assertIsNone(core.parse_valid_score(85))
+        self.assertIsNone(core.parse_valid_score(-1))
+        self.assertIsNone(core.parse_valid_score(float("nan")))
+        self.assertIsNone(core.parse_valid_score(float("inf")))
+
+    def test_llm_outage_preserves_queue_without_burning_retries(self):
+        items = [
+            {
+                "title": f"Breakthrough {i}",
+                "url": f"https://example.com/item-{i}",
+                "source": "Test",
+                "source_type": "rss",
+                "raw_summary": "Detailed scientific mechanism " * 10,
+                "_enqueued_at": core.utc_now().isoformat(),
+            }
+            for i in range(5)
+        ]
+        core.CANDIDATE_QUEUE.extend(items)
+        core.db_enqueue_pending(items)
+
+        with patch.object(app, "classify_batch", return_value=None), patch.object(
+            app, "send_telegram", return_value=True
+        ) as mock_tg:
+            app.drain_queue()
+
+        self.assertEqual(len(core.CANDIDATE_QUEUE), 5)
+        self.assertTrue(all(it.get("_retry_count", 0) == 0 for it in core.CANDIDATE_QUEUE))
+        self.assertIsNotNone(app._llm_backoff_until)
+        mock_tg.assert_called_once()
+
+        # Verify SQLite queue reload restores all 5 items after a simulated restart
+        core.CANDIDATE_QUEUE.clear()
+        core.SEEN_URLS_CACHE.clear()
+        core.SEEN_FINGERPRINTS_CACHE.clear()
+        restored = core.load_pending_queue()
+        self.assertEqual(restored, 5)
+        self.assertEqual(len(core.CANDIDATE_QUEUE), 5)
+
+    def test_digest_isolates_poison_item_and_marks_good_batches(self):
+        for idx in range(3):
+            core.insert_item(
+                {
+                    "title": f"Digest Story {idx}",
+                    "url": f"https://example.com/d-{idx}",
+                    "source": "Test",
+                    "source_type": "rss",
+                    "category": "Bio",
+                    "hardware_domain": "biotech",
+                    "bottleneck_addressed": "editing",
+                    "specific_tech": "CRISPR",
+                    "relevance_score": 7.2,
+                    "why_it_matters": "Detail",
+                    "ai_revolution_thesis": "Thesis",
+                    "telegram_summary": "Summary",
+                    "raw_summary": "Raw",
+                    "raw_llm_json": "{}",
+                }
+            )
+
+        def fake_send(msg, return_status=False):
+            if "d-1" in msg and "d-0" in msg:
+                return (False, True) if return_status else False
+            if "d-1" in msg:
+                return (False, True) if return_status else False
+            return (True, False) if return_status else True
+
+        with patch.object(core, "send_telegram", side_effect=fake_send):
+            sent = core.send_digest()
+
+        self.assertEqual(sent, 2)
+        conn = core.connect_db()
+        rows = {r["url"]: r["digest_sent"] for r in conn.execute("SELECT url, digest_sent FROM items").fetchall()}
+        self.assertEqual(rows["https://example.com/d-0"], 1)
+        self.assertEqual(rows["https://example.com/d-1"], -1)
+        self.assertEqual(rows["https://example.com/d-2"], 1)
+
+    def test_fingerprint_ttl_and_stub_upgrade(self):
+        stub = {
+            "title": "Weekly Deep-Tech Column",
+            "url": "https://example.com/w1",
+            "source": "HN",
+            "source_type": "community",
+            "raw_summary": "Newest Hacker News story. Points: 1. Comments: 0. Text: ",
+        }
+        core.mark_url_processed(stub, "rejected_stub")
+        fp = core.item_fingerprint(stub)
+
+        # Another bare stub is still blocked
+        self.assertTrue(core.processed_url_exists(stub["url"], item=stub))
+        # A full-text version of the same story is allowed through once
+        rich = dict(stub, raw_summary="Detailed experimental report with quantitative benchmarks " * 5)
+        self.assertFalse(core.processed_url_exists(rich["url"], item=rich))
+        self.assertFalse(core.processed_fingerprint_exists(fp, item=rich))
+
+        # Expired fingerprint (> FINGERPRINT_TTL_DAYS) allows weekly column reuse
+        old_ts = (core.utc_now() - dt.timedelta(days=core.FINGERPRINT_TTL_DAYS + 2)).isoformat()
+        conn = core.connect_db()
+        conn.execute(
+            "UPDATE processed_fingerprints SET status = 'rejected', last_seen_at = ? WHERE content_fingerprint = ?",
+            (old_ts, fp),
+        )
+        conn.commit()
+        self.assertFalse(core.processed_fingerprint_exists(fp, item=stub))
+
+    def test_no_github_homepage_fallback_and_arxiv_max_results_cap(self):
+        self.assertFalse(fetchers._should_allow_homepage_fallback("https://github.com/org/repo/releases.atom"))
+        self.assertTrue(fetchers._should_allow_homepage_fallback("https://spacenews.com/feed/"))
+
+        captured_urls = []
+
+        def fake_arxiv_atom(url, **kwargs):
+            captured_urls.append(url)
+            return []
+
+        with patch.object(fetchers, "_fetch_arxiv_atom", side_effect=fake_arxiv_atom):
+            fetchers.fetch_arxiv()
+            # Second immediate call should be throttled by ARXIV_POLL_MINUTES
+            fetchers.fetch_arxiv()
+
+        self.assertEqual(len(captured_urls), 1)
+        self.assertNotIn("max_results=4200", captured_urls[0])
+        self.assertIn("max_results=2000", captured_urls[0])
+
+    def test_jina_markdown_extracts_article_excerpt(self):
+        md = (
+            "[Novel Solid-State Battery Reaches 500 Wh/kg](https://www.nanowerk.com/newsid=12345.php)\n\n"
+            "Researchers demonstrated a sulfide-based solid electrolyte achieving 500 Wh/kg over 1,000 cycles "
+            "without dendrite formation at room temperature.\n\n"
+            "[Another Breakthrough Story Heading Here](https://www.nanowerk.com/newsid=12346.php)\n"
+        )
+        items = scrapers._parse_markdown_links(
+            md,
+            "https://www.nanowerk.com/",
+            "Nanowerk",
+            r"/newsid=\d+\.php",
+            scrapers.re.compile(r"/about"),
+            10,
+        )
+        self.assertEqual(len(items), 2)
+        self.assertIn("sulfide-based solid electrolyte", items[0]["raw_summary"])
+
+    def test_snippet_skips_binary_content_type(self):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.headers = {"Content-Type": "application/octet-stream", "Content-Length": "314572800"}
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        session = MagicMock()
+        session.get.return_value = resp
+
+        snippet = fetchers.fetch_webpage_summary_snippet(session, "https://example.com/huge.bin")
+        self.assertEqual(snippet, "")
+        resp.iter_content.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
