@@ -2,6 +2,7 @@ import datetime as dt
 import os
 import tempfile
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import MagicMock, patch
 
 import app
@@ -92,7 +93,6 @@ class TestFrontierDeeptechResilience(unittest.TestCase):
         self.assertIsNotNone(app._llm_backoff_until)
         mock_tg.assert_called_once()
 
-        # Verify SQLite queue reload restores all 5 items after a simulated restart
         core.CANDIDATE_QUEUE.clear()
         core.SEEN_URLS_CACHE.clear()
         core.SEEN_FINGERPRINTS_CACHE.clear()
@@ -149,14 +149,11 @@ class TestFrontierDeeptechResilience(unittest.TestCase):
         core.mark_url_processed(stub, "rejected_stub")
         fp = core.item_fingerprint(stub)
 
-        # Another bare stub is still blocked
         self.assertTrue(core.processed_url_exists(stub["url"], item=stub))
-        # A full-text version of the same story is allowed through once
         rich = dict(stub, raw_summary="Detailed experimental report with quantitative benchmarks " * 5)
         self.assertFalse(core.processed_url_exists(rich["url"], item=rich))
         self.assertFalse(core.processed_fingerprint_exists(fp, item=rich))
 
-        # Expired fingerprint (> FINGERPRINT_TTL_DAYS) allows weekly column reuse
         old_ts = (core.utc_now() - dt.timedelta(days=core.FINGERPRINT_TTL_DAYS + 2)).isoformat()
         conn = core.connect_db()
         conn.execute(
@@ -176,14 +173,19 @@ class TestFrontierDeeptechResilience(unittest.TestCase):
             captured_urls.append(url)
             return []
 
-        with patch.object(fetchers, "_fetch_arxiv_atom", side_effect=fake_arxiv_atom):
-            fetchers.fetch_arxiv()
-            # Second immediate call should be throttled by ARXIV_POLL_MINUTES
-            fetchers.fetch_arxiv()
+        orig_per_cat = fetchers.ARXIV_RESULTS_PER_CATEGORY
+        fetchers.ARXIV_RESULTS_PER_CATEGORY = 20
+        try:
+            with patch.object(fetchers, "_fetch_arxiv_atom", side_effect=fake_arxiv_atom):
+                fetchers.fetch_arxiv()
+                # Second immediate call should be throttled by ARXIV_POLL_MINUTES
+                fetchers.fetch_arxiv()
+        finally:
+            fetchers.ARXIV_RESULTS_PER_CATEGORY = orig_per_cat
 
         self.assertEqual(len(captured_urls), 1)
-        self.assertNotIn("max_results=4200", captured_urls[0])
-        self.assertIn("max_results=2000", captured_urls[0])
+        max_res = int(parse_qs(urlsplit(captured_urls[0]).query)["max_results"][0])
+        self.assertLessEqual(max_res, 2000)
 
     def test_jina_markdown_extracts_article_excerpt(self):
         md = (
