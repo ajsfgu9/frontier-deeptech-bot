@@ -1,7 +1,10 @@
+import calendar
 import os
+import random
 import time
 import json
 import html
+import math
 import sqlite3
 import datetime as dt
 import hashlib
@@ -10,7 +13,7 @@ import logging
 import threading
 from collections import defaultdict, deque, namedtuple
 from threading import Lock
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl, urlencode as encode_query
 
 import requests
@@ -19,14 +22,14 @@ from dotenv import load_dotenv
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
-from scrapers import split_pipe_specs
+from scrapers import _clean_text as clean_text, split_pipe_specs, storable_text
 
 load_dotenv()
 
 # =========================
-# Logging
+# Logging & Secret Redaction
 # =========================
 logging.basicConfig(
     level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").strip().upper(), logging.INFO),
@@ -35,22 +38,84 @@ logging.basicConfig(
 )
 log = logging.getLogger("frontier_deeptech_bot")
 
+_BOT_TOKEN_URL_RE = re.compile(r"(/bot)(\d+(?::|%3A)[^/\s'\"?]+)", re.IGNORECASE)
+
+
+def is_real_api_key(key):
+    value = (key or "").strip()
+    return bool(value) and not (value.startswith("your_") and value.endswith("_here"))
+
+
+def redact_secrets(text):
+    """Scrub Telegram bot tokens and configured API secrets from log/exception strings."""
+    if text is None:
+        return ""
+    scrubbed = _BOT_TOKEN_URL_RE.sub(r"\1<REDACTED>", str(text))
+    for var_name in (
+        "TELEGRAM_BOT_TOKEN",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "JINA_API_KEY",
+        "GITHUB_TOKEN",
+        "SCRAPER_PROXY_URL",
+    ):
+        val = globals().get(var_name) or os.getenv(var_name, "")
+        val = str(val or "").strip()
+        if len(val) >= 8 and is_real_api_key(val) and val in scrubbed:
+            scrubbed = scrubbed.replace(val, "<REDACTED>")
+    return scrubbed
+
+
+class SecretRedactionFilter(logging.Filter):
+    """Prevent bot tokens and API keys from ever reaching container logs."""
+
+    def filter(self, record):
+        try:
+            rendered = record.getMessage()
+            scrubbed = redact_secrets(rendered)
+            if scrubbed != rendered:
+                record.msg = scrubbed
+                record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = redact_secrets(record.exc_text)
+        except Exception:
+            pass
+        return True
+
+
+_secret_filter = SecretRedactionFilter()
+log.addFilter(_secret_filter)
+logging.root.addFilter(_secret_filter)
+for _root_handler in logging.root.handlers:
+    _root_handler.addFilter(_secret_filter)
+logging.lastResort.addFilter(_secret_filter)  # prints for loggers without a handler, such as APScheduler's
+
 # =========================
 # Environment helpers
 # =========================
 
 
 def get_int(name, default):
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
     try:
-        return int(os.getenv(name, str(default)))
+        return int(str(raw).strip())
     except Exception:
+        log.warning(f"Invalid integer for env var {name}={raw!r}; falling back to default {default}.")
         return default
 
 
 def get_float(name, default):
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
     try:
-        return float(os.getenv(name, str(default)))
+        return float(str(raw).strip())
     except Exception:
+        log.warning(f"Invalid float for env var {name}={raw!r}; falling back to default {default}.")
         return default
 
 
@@ -106,6 +171,7 @@ DB_PATH = os.getenv("DB_PATH", "/app/data/frontier_deeptech_trends.db").strip()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openrouter").strip().lower()
 LLM_FALLBACK_PROVIDER = os.getenv("LLM_FALLBACK_PROVIDER", "").strip().lower()
@@ -118,8 +184,8 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 # Safer default: fetch every 10 minutes, not every minute.
-FETCH_MINUTES = get_int("FETCH_MINUTES", 10)
-DIGEST_MINUTES = get_int("DIGEST_MINUTES", 360)
+FETCH_MINUTES = max(1, get_int("FETCH_MINUTES", 10))
+DIGEST_MINUTES = max(1, get_int("DIGEST_MINUTES", 360))
 
 # Caps are intentionally broad enough to capture the latest items from each source
 # over a 10-minute window, while preventing unlimited token/API pressure.
@@ -132,6 +198,7 @@ LLM_MIN_SCORE = get_float("LLM_MIN_SCORE", 7.0)
 ALERT_THRESHOLD = get_float("ALERT_THRESHOLD", 7.5)
 
 ARXIV_RESULTS_PER_CATEGORY = get_int("ARXIV_RESULTS_PER_CATEGORY", 6)
+ARXIV_POLL_MINUTES = max(1, get_int("ARXIV_POLL_MINUTES", 30))
 HN_NEW_STORIES_PER_RUN = get_int("HN_NEW_STORIES_PER_RUN", 80)
 TECHMEME_MAX_ITEMS = get_int("TECHMEME_MAX_ITEMS", 40)
 
@@ -150,16 +217,21 @@ DEBUG_LLM = get_bool("DEBUG_LLM", False)
 SEND_STARTUP_MESSAGE = get_bool("SEND_STARTUP_MESSAGE", True)
 
 QUEUE_FLUSH_LIMIT = get_int("QUEUE_FLUSH_LIMIT", 32)
-CHECK_QUEUE_SECONDS = get_int("CHECK_QUEUE_SECONDS", 60)
-FORCE_FLUSH_MINUTES = get_int("FORCE_FLUSH_MINUTES", 30)
+CHECK_QUEUE_SECONDS = max(1, get_int("CHECK_QUEUE_SECONDS", 60))
+FORCE_FLUSH_MINUTES = max(1, get_int("FORCE_FLUSH_MINUTES", 30))
+QUEUE_ITEM_TTL_HOURS = max(1, get_int("QUEUE_ITEM_TTL_HOURS", 24))
+LLM_FAILURE_BACKOFF_SECONDS = max(10, get_int("LLM_FAILURE_BACKOFF_SECONDS", 120))
+LLM_OUTAGE_ALERT_MINUTES = max(5, get_int("LLM_OUTAGE_ALERT_MINUTES", 60))
+FINGERPRINT_TTL_DAYS = max(1, get_int("FINGERPRINT_TTL_DAYS", 14))
+FETCH_SOURCE_TIMEOUT_SECONDS = max(20, get_int("FETCH_SOURCE_TIMEOUT_SECONDS", 120))
 
-MAX_ITEM_RETRIES = get_int("MAX_ITEM_RETRIES", 5)
+MAX_ITEM_RETRIES = max(1, get_int("MAX_ITEM_RETRIES", 5))
 
-FEED_FAILURE_THRESHOLD = get_int("FEED_FAILURE_THRESHOLD", 4)
-FEED_COOLDOWN_MINUTES = get_int("FEED_COOLDOWN_MINUTES", 180)
+FEED_FAILURE_THRESHOLD = max(1, get_int("FEED_FAILURE_THRESHOLD", 4))
+FEED_COOLDOWN_MINUTES = max(1, get_int("FEED_COOLDOWN_MINUTES", 180))
 
-HN_FETCH_WORKERS = get_int("HN_FETCH_WORKERS", 8)
-ARXIV_FETCH_WORKERS = get_int("ARXIV_FETCH_WORKERS", 4)
+HN_FETCH_WORKERS = max(1, get_int("HN_FETCH_WORKERS", 8))
+ARXIV_FETCH_WORKERS = max(1, get_int("ARXIV_FETCH_WORKERS", 4))
 
 HEALTHCHECK_FILE = os.getenv("HEALTHCHECK_FILE", "/app/data/heartbeat.txt").strip()
 
@@ -261,12 +333,27 @@ HTML_BROWSER_HEADERS = {
     "Upgrade-Insecure-Requests": "1",
 }
 
+NO_HOMEPAGE_FALLBACK_HOSTS = {
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "medium.com",
+    "substack.com",
+    "arxiv.org",
+    "export.arxiv.org",
+    "eprint.iacr.org",
+    "reddit.com",
+    "news.ycombinator.com",
+    "youtube.com",
+}
+
 
 # ==========================================
-# Volatile staging queue
+# Staging queue & caches (backed by SQLite pending_queue)
 # ==========================================
 
 CANDIDATE_QUEUE: list = []
+QUEUE_OVERFLOW = threading.Event()  # set while pending_queue holds stories that did not fit into CANDIDATE_QUEUE
 SEEN_URLS_CACHE: dict = {}
 SEEN_FINGERPRINTS_CACHE: dict = {}
 _queue_lock = Lock()
@@ -291,12 +378,10 @@ def utc_now():
 
 _last_flush_time = utc_now()
 
-
-def clean_text(value):
-    if not value:
-        return ""
-    text = html.unescape(str(value))
-    return " ".join(text.replace("\n", " ").replace("\t", " ").split())
+_HN_BOILERPLATE_RE = re.compile(
+    r"^(?:Newest|Trending)\s+Hacker\s+News\s+story\.\s*Points:\s*\d+\.\s*Comments:\s*\d+\.\s*Text:\s*",
+    re.IGNORECASE,
+)
 
 
 def safe_float(value, default=0.0):
@@ -304,6 +389,17 @@ def safe_float(value, default=0.0):
         return float(value)
     except Exception:
         return default
+
+
+def parse_valid_score(raw_score):
+    """Validate an LLM relevance score strictly within [0.0, 10.0] and finite."""
+    try:
+        val = float(raw_score)
+    except Exception:
+        return None
+    if math.isnan(val) or math.isinf(val) or val < 0.0 or val > 10.0:
+        return None
+    return val
 
 
 def safe_bool(value):
@@ -316,6 +412,51 @@ def safe_bool(value):
 
 def html_escape(value):
     return html.escape(clean_text(value), quote=False)
+
+
+def escape_html_attr(value):
+    """Escape a URL/attribute safely for Telegram HTML href without unescaping query entities."""
+    if not value:
+        return ""
+    cleaned = " ".join(str(value).strip().split())
+    return html.escape(cleaned, quote=True)
+
+
+def strip_html_tags(text):
+    """Convert Telegram HTML message to readable plain text for HTTP 400 fallback."""
+    if not text:
+        return ""
+    plain = re.sub(r'<a\s+href="([^"]+)">([^<]*)</a>', r"\2 (\1)", str(text), flags=re.IGNORECASE)
+    plain = re.sub(r"</?[a-zA-Z][^>]*>", "", plain)
+    return html.unescape(plain)
+
+
+def substantive_summary_len(item):
+    """Measure non-boilerplate summary length beyond the title alone."""
+    title = clean_text(item.get("title", "")).lower()
+    raw = clean_text(item.get("raw_summary", ""))
+    raw = _HN_BOILERPLATE_RE.sub("", raw).strip()
+    raw = re.sub(r"^(?:Tags|Author|Summary):\s*", "", raw, flags=re.IGNORECASE).strip()
+    if not raw or raw.lower() == title:
+        return 0
+    return len(raw)
+
+
+def cache_entry_blocks(entry, item=None, ttl_days=None):
+    """Check whether an in-memory seen cache entry should suppress an incoming item."""
+    if not entry:
+        return False
+    if isinstance(entry, dict):
+        ts = entry.get("ts")
+        if ttl_days is not None and isinstance(ts, dt.datetime):
+            if (utc_now() - ts).total_seconds() > ttl_days * 86400:
+                return False
+        if item is not None:
+            prev_len = entry.get("summary_len", 999)
+            if prev_len < 80 and substantive_summary_len(item) >= 160:
+                return False
+        return True
+    return True
 
 
 def normalize_url(url):
@@ -413,6 +554,12 @@ def _update_feed_cache_headers(feed_url, response_headers):
             "etag": etag or prev.get("etag"),
             "last_modified": last_modified or prev.get("last_modified"),
         }
+
+
+def _forget_feed_cache_headers(feed_url):
+    """Ask for the whole feed next time, not only if it changed."""
+    with _feed_state_lock:
+        FEED_CACHE_HEADERS.pop(feed_url, None)
 
 
 def ensure_db_directory():
@@ -537,6 +684,18 @@ def init_db():
         """
     )
 
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS pending_queue (
+            url TEXT PRIMARY KEY,
+            content_fingerprint TEXT,
+            payload_json TEXT NOT NULL,
+            enqueued_at TEXT NOT NULL,
+            retry_count INTEGER DEFAULT 0
+        )
+        """
+    )
+
     cur.execute("PRAGMA table_info(items)")
     existing_columns = {row[1] for row in cur.fetchall()}
     wanted_columns = {
@@ -560,6 +719,120 @@ def init_db():
     cur.execute("CREATE INDEX IF NOT EXISTS idx_items_digest ON items(digest_sent, relevance_score, created_at)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_at)")
     conn.commit()
+
+
+def db_enqueue_pending(items):
+    """Persist queued items to SQLite so container restarts do not lose waiting stories."""
+    if not items:
+        return
+    try:
+        now_iso = utc_now().isoformat()
+        conn = connect_db()
+        cur = conn.cursor()
+        rows = []
+        for item in items:
+            url = normalize_url(item.get("url", ""))
+            if not url:
+                continue
+            item.setdefault("_enqueued_at", now_iso)
+            rows.append(
+                (
+                    url,
+                    item_fingerprint(item),
+                    storable_text(json.dumps(item, ensure_ascii=False)),
+                    item["_enqueued_at"],
+                    int(item.get("_retry_count", 0)),
+                )
+            )
+        if rows:
+            cur.executemany(
+                """
+                INSERT INTO pending_queue (url, content_fingerprint, payload_json, enqueued_at, retry_count)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(url) DO UPDATE SET
+                    content_fingerprint = excluded.content_fingerprint,
+                    payload_json = excluded.payload_json,
+                    retry_count = excluded.retry_count
+                """,
+                rows,
+            )
+            conn.commit()
+    except Exception as exc:
+        log.warning(f"Could not persist pending_queue items: {redact_secrets(repr(exc))}")
+
+
+def db_remove_pending(urls):
+    if not urls:
+        return
+    try:
+        conn = connect_db()
+        cur = conn.cursor()
+        cur.executemany("DELETE FROM pending_queue WHERE url = ?", [(normalize_url(u),) for u in urls if u])
+        conn.commit()
+    except Exception as exc:
+        log.warning(f"Could not remove pending_queue items: {redact_secrets(repr(exc))}")
+
+
+def load_pending_queue():
+    """Fill the free places of CANDIDATE_QUEUE from SQLite, oldest first, and prune expired rows.
+
+    Runs on startup, and after a flush as long as QUEUE_OVERFLOW is set.
+    """
+    cutoff = (utc_now() - dt.timedelta(hours=QUEUE_ITEM_TTL_HOURS)).isoformat()
+    loaded = 0
+    expired_count = 0
+    QUEUE_OVERFLOW.clear()
+    try:
+        conn = connect_db()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM pending_queue WHERE enqueued_at < ?", (cutoff,))
+        expired_count = cur.rowcount or 0
+        # judged, but the bot stopped before it could remove the row
+        cur.execute(
+            """
+            DELETE FROM pending_queue WHERE EXISTS (
+                SELECT 1 FROM processed_urls
+                WHERE processed_urls.url = pending_queue.url AND last_seen_at >= enqueued_at
+            )
+            """
+        )
+        cur.execute("SELECT url, payload_json, enqueued_at, retry_count FROM pending_queue ORDER BY enqueued_at ASC")
+        rows = cur.fetchall()
+        conn.commit()
+    except Exception as exc:
+        QUEUE_OVERFLOW.set()
+        log.warning(f"Could not load pending_queue from SQLite: {redact_secrets(repr(exc))}")
+        return 0
+
+    now = utc_now()
+    with _queue_lock:
+        waiting = {item.get("url") for item in CANDIDATE_QUEUE}
+        for row in rows:
+            url = row["url"]
+            if url in waiting:
+                continue
+            if len(CANDIDATE_QUEUE) >= CANDIDATE_QUEUE_MAX:
+                QUEUE_OVERFLOW.set()
+                break
+            try:
+                item = json.loads(row["payload_json"])
+            except Exception:
+                continue
+            item["url"] = url
+            fp = item_fingerprint(item)
+            item["content_fingerprint"] = fp
+            item["_enqueued_at"] = row["enqueued_at"]
+            item["_retry_count"] = int(row["retry_count"] or 0)
+            slen = substantive_summary_len(item)
+            SEEN_URLS_CACHE[url] = {"ts": now, "summary_len": slen}
+            if fp:
+                SEEN_FINGERPRINTS_CACHE[fp] = {"ts": now, "summary_len": slen}
+            CANDIDATE_QUEUE.append(item)
+            loaded += 1
+
+    if loaded or expired_count:
+        log.info(f"Restored {loaded} pending item(s) from SQLite queue (pruned {expired_count} expired).")
+    return loaded
 
 
 def get_state(key, default=None):
@@ -594,25 +867,52 @@ def set_hn_high_water_mark(value):
     set_state("hn_high_water_mark", value)
 
 
-def processed_url_exists(url):
+def processed_url_exists(url, item=None):
     if not url:
         return True
     conn = connect_db()
     cur = conn.cursor()
-    cur.execute("SELECT 1 FROM processed_urls WHERE url = ? LIMIT 1", (url,))
-    return cur.fetchone() is not None
+    cur.execute("SELECT status FROM processed_urls WHERE url = ? LIMIT 1", (url,))
+    row = cur.fetchone()
+    if row is None:
+        return False
+    if row["status"] == "rejected_stub" and item is not None and substantive_summary_len(item) >= 160:
+        return False
+    return True
 
 
-def processed_fingerprint_exists(content_fingerprint):
+def processed_fingerprint_exists(content_fingerprint, item=None):
     if not content_fingerprint:
         return False
     conn = connect_db()
     cur = conn.cursor()
     cur.execute(
-        "SELECT 1 FROM processed_fingerprints WHERE content_fingerprint = ? LIMIT 1",
+        "SELECT status, last_seen_at FROM processed_fingerprints WHERE content_fingerprint = ? LIMIT 1",
         (content_fingerprint,),
     )
-    return cur.fetchone() is not None
+    row = cur.fetchone()
+    if row is None:
+        return False
+    cutoff = (utc_now() - dt.timedelta(days=FINGERPRINT_TTL_DAYS)).isoformat()
+    if row["last_seen_at"] and row["last_seen_at"] < cutoff:
+        return False
+    if row["status"] == "rejected_stub" and item is not None and substantive_summary_len(item) >= 160:
+        return False
+    return True
+
+
+def is_url_known(url, item=None):
+    """Fast check used by RSS pagination to skip already-processed entries without wasting cap slots.
+
+    With the item, a story that was judged by its headline alone counts as new once its text is there.
+    """
+    norm = normalize_url(url)
+    if not norm:
+        return True
+    with _queue_lock:
+        if cache_entry_blocks(SEEN_URLS_CACHE.get(norm), item=item):
+            return True
+    return processed_url_exists(norm, item=item)
 
 
 def mark_url_processed(item, status):
@@ -666,8 +966,16 @@ def mark_url_processed(item, status):
 
 
 def insert_item(item, sent_alert=0, digest_sent=0):
+    """Store an accepted story. Returns False if its address or its title is already there: the headline-only
+    and the full version of a story can both have been waiting for the LLM."""
     conn = connect_db()
     cur = conn.cursor()
+    fp = item_fingerprint(item)
+    if fp:
+        cutoff = (utc_now() - dt.timedelta(days=FINGERPRINT_TTL_DAYS)).isoformat()
+        cur.execute("SELECT 1 FROM items WHERE content_fingerprint = ? AND created_at >= ? LIMIT 1", (fp, cutoff))
+        if cur.fetchone():
+            return False
     try:
         cur.execute(
             """
@@ -682,7 +990,7 @@ def insert_item(item, sent_alert=0, digest_sent=0):
             """,
             (
                 normalize_url(item.get("url", "")),
-                item_fingerprint(item),
+                fp,
                 item.get("title", ""),
                 item.get("source", ""),
                 item.get("source_type", ""),
@@ -714,10 +1022,10 @@ def insert_item(item, sent_alert=0, digest_sent=0):
 # =========================
 
 
-def send_telegram(message):
+def send_telegram(message, return_status=False):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         log.warning("Telegram disabled: missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID.")
-        return False
+        return (False, False) if return_status else False
 
     api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     text = message.strip()
@@ -737,6 +1045,7 @@ def send_telegram(message):
         chunks.append(current)
 
     success = True
+    permanent_error = False
     for chunk in chunks:
         payload = {
             "chat_id": TELEGRAM_CHAT_ID,
@@ -745,16 +1054,55 @@ def send_telegram(message):
             "disable_web_page_preview": False,
         }
         try:
-            response = requests.post(api_url, json=payload, timeout=30)
-            if response.status_code != 200:
-                log.warning(f"Telegram sending issue: {response.status_code} {response.text[:500]}")
+            response = requests.post(api_url, json=payload, timeout=(10, 20))
+            if response.status_code == 200:
+                pass
+            elif response.status_code == 429:
+                retry_after = 3
+                try:
+                    retry_after = min(10, max(1, int((response.json().get("parameters") or {}).get("retry_after", 3))))
+                except Exception:
+                    pass
+                log.warning(f"Telegram rate-limited (429); retrying in {retry_after}s.")
+                time.sleep(retry_after)
+                retry_resp = requests.post(api_url, json=payload, timeout=(10, 20))
+                if retry_resp.status_code != 200:
+                    log.warning(f"Telegram retry failed: {retry_resp.status_code} {redact_secrets(retry_resp.text[:300])}")
+                    success = False
+            elif response.status_code == 400:
+                log.warning(
+                    f"Telegram rejected HTML chunk (400): {redact_secrets(response.text[:300])}. "
+                    "Retrying chunk as plain text."
+                )
+                plain_payload = {
+                    "chat_id": TELEGRAM_CHAT_ID,
+                    "text": strip_html_tags(chunk)[:3800],
+                    "disable_web_page_preview": False,
+                }
+                plain_resp = requests.post(api_url, json=plain_payload, timeout=(10, 20))
+                if plain_resp.status_code != 200:
+                    log.error(
+                        f"Telegram plain-text fallback rejected ({plain_resp.status_code}): "
+                        f"{redact_secrets(plain_resp.text[:300])}"
+                    )
+                    success = False
+                    # "chat not found", "not enough rights ..." or "PEER_ID_INVALID" are not the message's fault
+                    chat_problem = any(word in plain_resp.text.lower() for word in ("chat", "rights", "peer"))
+                    if plain_resp.status_code == 400 and not chat_problem:
+                        permanent_error = True
+            else:
+                # 401, 403 or 404: wrong token, or the bot was removed from the chat. Not the message's fault.
+                log.warning(
+                    f"Telegram sending issue: {response.status_code} {redact_secrets(response.text[:500])}"
+                )
                 success = False
         except Exception as exc:
-            log.warning(f"Telegram sending exception: {repr(exc)}")
+            log.warning(f"Telegram sending exception: {redact_secrets(repr(exc))}")
             success = False
         time.sleep(1)
 
-    return success
+    return (success, permanent_error) if return_status else success
+
 
 def send_telegram_document(filename, text_content):
     """Sends a text string as a downloadable file to Telegram."""
@@ -762,28 +1110,29 @@ def send_telegram_document(filename, text_content):
         return False
 
     api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
-    
+
     files = {
-        "document": (filename, text_content.encode('utf-8'))
+        "document": (filename, text_content.encode("utf-8"))
     }
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "caption": "📊 Raw fetched titles (pre-deduplication)"
     }
-    
+
     try:
-        response = requests.post(api_url, data=payload, files=files, timeout=30)
+        response = requests.post(api_url, data=payload, files=files, timeout=(10, 25))
         if response.status_code != 200:
-            log.warning(f"Telegram document sending issue: {response.status_code} {response.text[:500]}")
+            log.warning(f"Telegram document sending issue: {response.status_code} {redact_secrets(response.text[:500])}")
             return False
         return True
     except Exception as exc:
-        log.warning(f"Telegram document sending exception: {repr(exc)}")
+        log.warning(f"Telegram document sending exception: {redact_secrets(repr(exc))}")
         return False
+
 
 def format_item_html(row, include_score=True):
     title = html_escape(row["title"])
-    url = html_escape(row["url"])
+    url = escape_html_attr(row["url"])
     source = html_escape(row["source"])
     score = safe_float(row["relevance_score"], 0)
     tech = html_escape(row["specific_tech"] or row["category"])
@@ -798,7 +1147,7 @@ def format_item_html(row, include_score=True):
         lines.append(f"<b>{score:.1f}/10</b> · {tech}")
     else:
         lines.append(f"<b>{tech}</b>")
-    lines.append(f"<a href=\"{url}\">{title}</a>")
+    lines.append(f'<a href="{url}">{title}</a>')
     lines.append(f"Source: {source}")
     if domain or bottleneck:
         lines.append(f"Layer: {domain} · Bottleneck: {bottleneck}")
@@ -811,25 +1160,14 @@ def format_item_html(row, include_score=True):
     return "\n".join(lines)
 
 
-def send_immediate_alerts(alert_items):
-    if not alert_items:
-        return []
-
-    items_to_send = (
-        alert_items[:MAX_ALERTS_PER_FLUSH]
-        if MAX_ALERTS_PER_FLUSH > 0
-        else list(alert_items)
-    )
-
-    header = "🚨 <b>High-signal Frontier Deep-Tech alert</b>"
-    max_msg_chars = 3800
+def _pack_html_batches(header, items, include_score=True, max_msg_chars=3800):
     batches = []
     current_blocks = [header]
     current_items = []
     current_len = len(header)
 
-    for item in items_to_send:
-        block = format_item_html(item, include_score=True)
+    for item in items:
+        block = format_item_html(item, include_score=include_score)
         separator_len = 2  # "\n\n"
         if current_items and (current_len + separator_len + len(block)) > max_msg_chars:
             batches.append((current_items, "\n\n".join(current_blocks)))
@@ -843,20 +1181,68 @@ def send_immediate_alerts(alert_items):
 
     if current_items:
         batches.append((current_items, "\n\n".join(current_blocks)))
+    return batches
+
+
+def send_immediate_alerts(alert_items, return_failed=False):
+    if not alert_items:
+        return ([], []) if return_failed else []
+
+    items_to_send = (
+        alert_items[:MAX_ALERTS_PER_FLUSH]
+        if MAX_ALERTS_PER_FLUSH > 0
+        else list(alert_items)
+    )
+
+    header = "🚨 <b>High-signal Frontier Deep-Tech alert</b>"
+    batches = _pack_html_batches(header, items_to_send, include_score=True)
 
     sent_urls = []
+    permanently_failed_urls = []
     for batch_items, message in batches:
-        if not send_telegram(message):
+        ok, perm_err = send_telegram(message, return_status=True)
+        if ok:
+            sent_urls.extend(item["url"] for item in batch_items)
+            continue
+
+        if perm_err and len(batch_items) > 1:
             log.warning(
-                f"Immediate alert send failed for {len(batch_items)} item(s); "
-                "they remain pending in SQLite for the next alert retry cycle."
+                f"Telegram permanently rejected alert batch of {len(batch_items)} item(s); "
+                "retrying items individually to isolate any malformed entry."
             )
-            break
-        sent_urls.extend(item["url"] for item in batch_items)
+            transient_hit = False
+            for single in batch_items:
+                single_msg = "\n\n".join([header, format_item_html(single, include_score=True)])
+                s_ok, s_perm = send_telegram(single_msg, return_status=True)
+                if s_ok:
+                    sent_urls.append(single["url"])
+                elif s_perm:
+                    log.error(f"Telegram permanently rejected alert item {single['url']}; skipping it.")
+                    permanently_failed_urls.append(single["url"])
+                else:
+                    transient_hit = True
+                    break
+            if transient_hit:
+                break
+            continue
+
+        if perm_err and len(batch_items) == 1:
+            log.error(f"Telegram permanently rejected alert item {batch_items[0]['url']}; skipping it.")
+            permanently_failed_urls.append(batch_items[0]["url"])
+            continue
+
+        log.warning(
+            f"Immediate alert send failed for {len(batch_items)} item(s); "
+            "they remain pending in SQLite for the next alert retry cycle."
+        )
+        break
 
     if sent_urls:
         log.info(f"Sent {len(sent_urls)} immediate alert item(s).")
-    return sent_urls
+    elif permanently_failed_urls:
+        log.warning("Telegram took none of the alerts, so the chat is the problem. They stay pending.")
+        permanently_failed_urls = []
+    return (sent_urls, permanently_failed_urls) if return_failed else sent_urls
 
 
 def flush_pending_alerts():
@@ -886,16 +1272,22 @@ def flush_pending_alerts():
         if not rows:
             return 0
 
-        sent_urls = send_immediate_alerts(rows)
+        sent_urls, perm_failed_urls = send_immediate_alerts(rows, return_failed=True)
+        digest_flag = 0 if INCLUDE_ALERTS_IN_DIGEST else 1
         if sent_urls:
-            digest_flag = 0 if INCLUDE_ALERTS_IN_DIGEST else 1
             cur.executemany(
                 "UPDATE items SET sent_alert = 1, digest_sent = ? WHERE url = ?",
                 [(digest_flag, url) for url in sent_urls],
             )
+        if perm_failed_urls:
+            cur.executemany(
+                "UPDATE items SET sent_alert = -1 WHERE url = ?",
+                [(url,) for url in perm_failed_urls],
+            )
+        if sent_urls or perm_failed_urls:
             conn.commit()
 
-        remaining = len(rows) - len(sent_urls)
+        remaining = len(rows) - len(sent_urls) - len(perm_failed_urls)
         if remaining > 0:
             log.info(
                 f"{remaining} alert-tier item(s) remain pending after this flush "
@@ -909,15 +1301,15 @@ def flush_pending_alerts():
 def send_digest():
     conn = connect_db()
     cur = conn.cursor()
-    
+
     time_window = (utc_now() - dt.timedelta(hours=24)).isoformat()
-    
+
     if INCLUDE_ALERTS_IN_DIGEST:
         cur.execute(
             """
             SELECT * FROM items
-            WHERE digest_sent = 0 
-              AND relevance_score >= ? 
+            WHERE digest_sent = 0
+              AND relevance_score >= ?
               AND (relevance_score < ? OR sent_alert = 1)
               AND created_at >= ?
             ORDER BY relevance_score DESC, created_at DESC
@@ -929,8 +1321,8 @@ def send_digest():
         cur.execute(
             """
             SELECT * FROM items
-            WHERE digest_sent = 0 
-              AND relevance_score >= ? 
+            WHERE digest_sent = 0
+              AND relevance_score >= ?
               AND relevance_score < ?
               AND created_at >= ?
             ORDER BY relevance_score DESC, created_at DESC
@@ -948,35 +1340,70 @@ def send_digest():
         return 0
 
     header = f"🧬 <b>Frontier Deep-Tech digest</b> · {len(rows)} new signal(s)"
-    blocks = [header]
-    for row in rows:
-        blocks.append(format_item_html(row, include_score=True))
-    message = "\n\n".join(blocks)
+    batches = _pack_html_batches(header, rows, include_score=True)
 
-    if not send_telegram(message):
-        log.warning("Digest send failed; items remain unsent.")
-        return 0
+    sent_ids = []
+    refused_ids = []
+    for batch_rows, message in batches:
+        ok, perm_err = send_telegram(message, return_status=True)
+        if ok:
+            batch_ids = [row["id"] for row in batch_rows]
+            cur.executemany("UPDATE items SET digest_sent = 1 WHERE id = ?", [(item_id,) for item_id in batch_ids])
+            conn.commit()
+            sent_ids.extend(batch_ids)
+            continue
 
-    ids = [row["id"] for row in rows]
-    conn = connect_db()
-    cur = conn.cursor()
-    cur.executemany("UPDATE items SET digest_sent = 1 WHERE id = ?", [(item_id,) for item_id in ids])
-    conn.commit()
-    log.info(f"Sent {len(ids)} digest items.")
-    return len(ids)
+        if perm_err and len(batch_rows) > 1:
+            log.warning(
+                f"Telegram permanently rejected digest batch of {len(batch_rows)} item(s); "
+                "retrying items individually to isolate any malformed entry."
+            )
+            transient_hit = False
+            for single in batch_rows:
+                single_msg = "\n\n".join([header, format_item_html(single, include_score=True)])
+                s_ok, s_perm = send_telegram(single_msg, return_status=True)
+                if s_ok:
+                    cur.execute("UPDATE items SET digest_sent = 1 WHERE id = ?", (single["id"],))
+                    conn.commit()
+                    sent_ids.append(single["id"])
+                elif s_perm:
+                    log.error(f"Telegram permanently rejected digest item id={single['id']}.")
+                    refused_ids.append(single["id"])
+                else:
+                    transient_hit = True
+                    break
+            if transient_hit:
+                break
+            continue
+
+        if perm_err and len(batch_rows) == 1:
+            log.error(f"Telegram permanently rejected digest item id={batch_rows[0]['id']}.")
+            refused_ids.append(batch_rows[0]["id"])
+            continue
+
+        log.warning("Digest send failed; remaining unsent items stay pending.")
+        break
+
+    if sent_ids:
+        log.info(f"Sent {len(sent_ids)} digest items.")
+        # Skip a refused story only if others got through. Otherwise the chat is the problem.
+        cur.executemany("UPDATE items SET digest_sent = -1 WHERE id = ?", [(item_id,) for item_id in refused_ids])
+        conn.commit()
+    return len(sent_ids)
+
 
 def send_raw_json_dump(raw_items):
     """Sends all raw fetched items as an uncleaned JSON file to Telegram."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False
-    
+
     api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
     filename = f"raw_fetch_dump_{utc_now().strftime('%Y%m%d_%H%M%S')}.json"
-    
+
     try:
         json_content = json.dumps(raw_items, indent=2, ensure_ascii=False)
     except Exception as exc:
-        log.warning(f"Failed to serialize raw JSON dump: {repr(exc)}")
+        log.warning(f"Failed to serialize raw JSON dump: {redact_secrets(repr(exc))}")
         return False
 
     files = {
@@ -984,17 +1411,17 @@ def send_raw_json_dump(raw_items):
     }
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
-        "caption": f"📁 <b>Raw JSON Fetch Dump</b>\nTotal items: {len(raw_items)} (Pre-cleaning & pre-slicing)",
+        "caption": f"📁 <b>Raw JSON Fetch Dump</b>\nTotal items: {len(raw_items)} (Pre-cleaning &amp; pre-slicing)",
         "parse_mode": "HTML"
     }
-    
+
     try:
-        response = requests.post(api_url, data=payload, files=files, timeout=45)
+        response = requests.post(api_url, data=payload, files=files, timeout=(10, 35))
         if response.status_code != 200:
-            log.warning(f"Telegram raw JSON sending issue: {response.status_code} {response.text[:500]}")
+            log.warning(f"Telegram raw JSON sending issue: {response.status_code} {redact_secrets(response.text[:500])}")
             return False
         log.info(f"Sent raw JSON dump ({len(raw_items)} items) to Telegram.")
         return True
     except Exception as exc:
-        log.warning(f"Telegram raw JSON sending exception: {repr(exc)}")
+        log.warning(f"Telegram raw JSON sending exception: {redact_secrets(repr(exc))}")
         return False
